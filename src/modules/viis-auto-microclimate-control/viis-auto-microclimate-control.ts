@@ -26,6 +26,7 @@ import {
     ERROR_MESSAGES
 } from "./constants";
 import { FanControlService } from "./services/fanControlService";
+import { ConfigAlertService } from "./services/configAlertService";
 import { GlobalContextHelper } from "../../ultils/global-context-helper";
 
 module.exports = function (RED: NodeAPI) {
@@ -191,7 +192,15 @@ module.exports = function (RED: NodeAPI) {
                     fanControlService,
                     waterPumpControlService,
                     curtainControlService,
-                    pollingInterval
+                    pollingInterval,
+                    new ConfigAlertService(
+                        () => ({
+                            backendUrl: globalHelper.getEnvVar("VIIS_BACKEND", ""),
+                            deviceAccessToken: globalHelper.getEnvVar("DEVICE_ACCESS_TOKEN", ""),
+                            deviceId: globalHelper.getEnvVar(ENV_KEYS.DEVICE_ID, "unknown"),
+                        }),
+                        { warn: (m: string) => node.warn(m), error: (m: string) => node.error(m) },
+                    )
                 );
 
                 logger.log("All services initialized successfully");

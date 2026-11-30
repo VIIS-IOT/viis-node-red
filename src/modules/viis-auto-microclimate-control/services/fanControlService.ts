@@ -35,6 +35,10 @@ import {
 } from "../utils/groupUtils";
 import { minutesToMs, hasTimeElapsed, getCurrentTimestamp } from "../utils/timeUtils";
 
+const FAN_DAO_ENABLED_KEY = "fan_dao_auto_enabled";
+const FAN_DAO_OFF_SINCE_KEY = "fan_dao_auto_off_since";
+export const FAN_DAO_OFF_SETTLE_MS = 30_000;
+
 export class FanControlService implements IFanControlService {
     private flowContext: any;
     private globalContext: any;
@@ -74,10 +78,6 @@ export class FanControlService implements IFanControlService {
             if (this.isTransitionInProgress()) {
                 this.logger.debug("Fan group transition in progress, skipping new fan control logic");
 
-                // Still process fan dao control as it's independent
-                const fanDaoActions = await this.processFanDaoControl(config);
-                actions.push(...fanDaoActions);
-
                 return actions;
             }
 
@@ -106,10 +106,6 @@ export class FanControlService implements IFanControlService {
                     actions.push(...thresholdActions);
                 }
             }
-
-            // Process fan dao control
-            const fanDaoActions = await this.processFanDaoControl(config);
-            actions.push(...fanDaoActions);
 
             return actions;
 
@@ -302,14 +298,38 @@ export class FanControlService implements IFanControlService {
         }
     }
 
+    /** Circulation fans (quạt đảo) as their own control section. */
+    async processCirculationFanControl(config: AutoControlConfig): Promise<ControlAction[]> {
+        return this.processFanDaoControl(config);
+    }
+
     /**
      * Process fan dao (reverse fan) control
      * Modes: 1 = Synchronization (all 3 together), 2 = Scrolling (sequential Q1→Q2→Q3)
      */
     async processFanDaoControl(config: AutoControlConfig): Promise<ControlAction[]> {
         try {
-            // Check if fan dao control is enabled
-            if (config.set_mode_fan_dao !== 1) {
+            // Fan dao off: switch the fans OFF once when auto is turned off (then leave manual control alone).
+            // Before, "off" kept whatever state the fans were in, so fans left ON kept running for hours.
+            // The OFF is sent only after "off" has held for FAN_DAO_OFF_SETTLE_MS: during a program hand-over the
+            // config is briefly 0 before the next program writes its values, and an OFF->ON flick wears the relays.
+            const enabled = Number(config.set_mode_fan_dao) === 1;
+            const now = Date.now();
+            if (enabled) {
+                this.flowContext.set(FAN_DAO_ENABLED_KEY, true);
+                this.flowContext.set(FAN_DAO_OFF_SINCE_KEY, null);
+            } else {
+                if (this.flowContext.get(FAN_DAO_ENABLED_KEY) === true) {
+                    const offSince = this.flowContext.get(FAN_DAO_OFF_SINCE_KEY) || now;
+                    this.flowContext.set(FAN_DAO_OFF_SINCE_KEY, offSince);
+                    if (now - offSince >= FAN_DAO_OFF_SETTLE_MS) {
+                        this.flowContext.set(FAN_DAO_ENABLED_KEY, false);
+                        this.flowContext.set(FAN_DAO_OFF_SINCE_KEY, null);
+                        this.flowContext.set(`${CONTEXT_KEYS.FAN_ROTATION_STATE}_dao_sync`, { isOn: false, lastToggleTime: 0 });
+                        this.logger.warn("Fan dao auto switched off: turning circulation fans OFF");
+                        return createFanDaoActions(false, "Fan dao auto switched off", this.getCoilMapping());
+                    }
+                }
                 this.logger.debug("Fan dao control is disabled");
                 return [];
             }

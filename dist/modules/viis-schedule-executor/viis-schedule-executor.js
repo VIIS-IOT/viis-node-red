@@ -273,7 +273,7 @@ module.exports = function (RED) {
             node.error(`Failed to initialize Modbus client: ${error.message}`);
         });
         node.on("input", async function (msg, send, done) {
-            var _a;
+            var _a, _b;
             try {
                 // Ensure Modbus client is ready before processing
                 if (!modbusClient) {
@@ -555,8 +555,14 @@ module.exports = function (RED) {
                 debugLog(`Found ${schedules.length} schedule(s).`);
                 // Run hourly cleanup of stale status history entries
                 cleanStaleStatusHistory();
+                // Hand-over order: finish schedules that are no longer due BEFORE starting new ones.
+                // The DB returns rows grouped by plan id, so a day program ending at 17:00 could be finished
+                // after the night program starting at 17:00 and reset the night's config keys to 0.
+                const dueById = new Map(schedules.map((s) => [s.name, scheduleService.isScheduleDue(s)]));
+                const endsFirst = (s) => (s.status === "running" && !dueById.get(s.name) ? 0 : 1);
+                schedules.sort((a, b) => endsFirst(a) - endsFirst(b));
                 for (const schedule of schedules) {
-                    const isDue = scheduleService.isScheduleDue(schedule);
+                    const isDue = (_b = dueById.get(schedule.name)) !== null && _b !== void 0 ? _b : scheduleService.isScheduleDue(schedule);
                     // POWER OUTAGE RECOVERY: Check if schedule is marked "running" but has no active commands
                     // This happens after power outage when activeModbusCommands was cleared on startup.
                     // Config-only schedules never store commands, so only count writes START would make.

@@ -662,8 +662,15 @@ module.exports = function (RED: NodeAPI) {
                 // Run hourly cleanup of stale status history entries
                 cleanStaleStatusHistory();
 
+                // Hand-over order: finish schedules that are no longer due BEFORE starting new ones.
+                // The DB returns rows grouped by plan id, so a day program ending at 17:00 could be finished
+                // after the night program starting at 17:00 and reset the night's config keys to 0.
+                const dueById = new Map(schedules.map((s) => [s.name, scheduleService.isScheduleDue(s)]));
+                const endsFirst = (s: TabiotSchedule) => (s.status === "running" && !dueById.get(s.name) ? 0 : 1);
+                schedules.sort((a, b) => endsFirst(a) - endsFirst(b));
+
                 for (const schedule of schedules) {
-                    const isDue = scheduleService.isScheduleDue(schedule);
+                    const isDue = dueById.get(schedule.name) ?? scheduleService.isScheduleDue(schedule);
 
                     // POWER OUTAGE RECOVERY: Check if schedule is marked "running" but has no active commands
                     // This happens after power outage when activeModbusCommands was cleared on startup.
