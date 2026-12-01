@@ -445,7 +445,8 @@ describe("Microclimate Integration Tests", () => {
             expect(fansOn).toHaveLength(6);
 
             // 2. Fan dao: sync mode, first run → toggle ON (lastToggleTime=0)
-            const fanDaoActions = fanActions.filter(a => a.deviceKey.startsWith("quat_dao_"));
+            // circulation fans are their own control section
+            const fanDaoActions = (await fanService.processCirculationFanControl(config)).filter(a => a.deviceKey.startsWith("quat_dao_"));
             expect(fanDaoActions.length).toBeGreaterThan(0);
             expect(fanDaoActions.every(a => a.value === true)).toBe(true); // All ON
 
@@ -489,7 +490,8 @@ describe("Microclimate Integration Tests", () => {
         });
 
         it("rejects set_gr_alternate_fan = 5 (not in [1,2,3,4,6])", () => {
-            setupServices({ set_gr_alternate_fan: 5 });
+            // the group size only matters when big fans run in rotation mode
+            setupServices({ set_mode_fan: 1, set_auto_mode_fan: 1, set_gr_alternate_fan: 5 });
             expect(configService.isConfigValid()).toBe(false);
         });
 

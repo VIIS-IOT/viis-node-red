@@ -1,3 +1,5 @@
+import { ConfigAlertService } from "../services/configAlertService";
+import type { ConfigSection } from "../services/configService";
 /**
  * Auto Control Handler for VIIS Auto Microclimate Control Node
  * Main orchestrator for all control logic
@@ -41,6 +43,7 @@ export class AutoControlHandler implements IAutoControlHandler {
     private controlTimer: NodeJS.Timeout | null = null;
     private controlActiveState: boolean = false;
     private pollingInterval: number;
+    private configAlert?: ConfigAlertService;
 
     constructor(
         options: ServiceOptions,
@@ -50,8 +53,10 @@ export class AutoControlHandler implements IAutoControlHandler {
         fanControlService: IFanControlService,
         waterPumpControlService: IWaterPumpControlService,
         curtainControlService: ICurtainControlService,
-        pollingInterval: number = CONTROL_CONFIG.POLLING_INTERVAL_MS
+        pollingInterval: number = CONTROL_CONFIG.POLLING_INTERVAL_MS,
+        configAlert?: ConfigAlertService
     ) {
+        this.configAlert = configAlert;
         this.node = options.node;
         this.flowContext = options.flowContext;
         this.logger = new Logger(options.node, options.nodeId);
@@ -141,6 +146,17 @@ export class AutoControlHandler implements IAutoControlHandler {
                 this.logger.warn("Skipping fan control — invalid config");
             }
 
+            // 2b. Circulation fans (own section: a mistake here no longer stops the big fans, and back)
+            if (this.configService.isFanDaoConfigValid()) {
+                const fanDaoActions = this.fanControlService.processCirculationFanControl
+                    ? await this.fanControlService.processCirculationFanControl(config)
+                    : [];
+                allActions.push(...fanDaoActions);
+            } else {
+                skippedSections.push("fanDao");
+                this.logger.warn("Skipping circulation fan control — invalid config");
+            }
+
             // 3. Process curtain control
             if (this.configService.isCurtainConfigValid()) {
                 const curtainActions = await this.curtainControlService.processCurtainControl(config, sensorData, deviceStatus);
@@ -170,6 +186,15 @@ export class AutoControlHandler implements IAutoControlHandler {
                 const skipNote = skippedSections.length > 0 ? ` (skip: ${skippedSections.join(',')})` : '';
                 this.node.status({ fill: "green", shape: "ring", text: `${STATUS_MESSAGES.READY}${skipNote}` });
                 this.logger.debug(`Control cycle completed - no actions needed${skipNote}`);
+            }
+
+            // Tell the customer when a section is stopped by a wrong setting (and when it is fixed)
+            if (this.configAlert && this.configService.getSectionIssues) {
+                for (const section of ["fan", "fanDao", "waterPump", "curtain"] as ConfigSection[]) {
+                    // not awaited: a slow or unreachable server must never delay the control cycle
+                    this.configAlert.update(section, this.configService.getSectionIssues(section))
+                        .catch((e) => this.logger.error(`Config alert ${section}: ${(e as Error).message}`));
+                }
             }
 
         } catch (error) {

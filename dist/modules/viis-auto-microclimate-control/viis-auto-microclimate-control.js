@@ -17,6 +17,7 @@ const curtainControlService_1 = require("./services/curtainControlService");
 const logger_1 = require("./utils/logger");
 const constants_1 = require("./constants");
 const fanControlService_1 = require("./services/fanControlService");
+const configAlertService_1 = require("./services/configAlertService");
 const global_context_helper_1 = require("../../ultils/global-context-helper");
 module.exports = function (RED) {
     function ViisAutoMicroclimateControlNode(config) {
@@ -153,7 +154,11 @@ module.exports = function (RED) {
                 const curtainControlService = new curtainControlService_1.CurtainControlService(serviceOptions);
                 // Initialize auto control handler
                 const pollingInterval = config.pollingInterval || constants_1.CONTROL_CONFIG.POLLING_INTERVAL_MS;
-                const autoControlHandler = new autoControlHandler_1.AutoControlHandler(serviceOptions, configService, sensorService, modbusService, fanControlService, waterPumpControlService, curtainControlService, pollingInterval);
+                const autoControlHandler = new autoControlHandler_1.AutoControlHandler(serviceOptions, configService, sensorService, modbusService, fanControlService, waterPumpControlService, curtainControlService, pollingInterval, new configAlertService_1.ConfigAlertService(() => ({
+                    backendUrl: globalHelper.getEnvVar("VIIS_BACKEND", ""),
+                    deviceAccessToken: globalHelper.getEnvVar("DEVICE_ACCESS_TOKEN", ""),
+                    deviceId: globalHelper.getEnvVar(constants_1.ENV_KEYS.DEVICE_ID, "unknown"),
+                }), { warn: (m) => node.warn(m), error: (m) => node.error(m) }));
                 logger.log("All services initialized successfully");
                 // Start control loop
                 autoControlHandler.startControlLoop();

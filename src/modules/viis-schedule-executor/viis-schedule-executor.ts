@@ -33,6 +33,9 @@ const TICK_TIMEOUT_MS = 180000;
 const SCHEDULE_EXECUTOR_HEARTBEAT_KEY = "scheduleExecutorHeartbeat";
 
 module.exports = function (RED: NodeAPI) {
+    const CONFIG_SNAPSHOT_DELAY_MS = 5_000;      // after a program change, so the snapshot arrives last
+    const CONFIG_SNAPSHOT_INTERVAL_MS = 10 * 60_000;
+
     function ScheduleExecutorNode(this: Node, config: ScheduleExecutorNodeDef) {
         RED.nodes.createNode(this, config);
         const node = this;
@@ -676,13 +679,21 @@ module.exports = function (RED: NodeAPI) {
                 // Run hourly cleanup of stale status history entries
                 cleanStaleStatusHistory();
 
+                // Hand-over order: finish schedules that are no longer due BEFORE starting new ones.
+                // The DB returns rows grouped by plan id, so a day program ending at 17:00 could be finished
+                // after the night program starting at 17:00 and reset the night's config keys to 0.
+                const dueById = new Map(schedules.map((s) => [s.name, scheduleService.isScheduleDue(s)]));
+                let configChangedThisTick = false;
+                const endsFirst = (s: TabiotSchedule) => (s.status === "running" && !dueById.get(s.name) ? 0 : 1);
+                schedules.sort((a, b) => endsFirst(a) - endsFirst(b));
+
                 for (const schedule of schedules) {
                     if (isScheduleTransitionInFlight(globalContext, schedule.name)) {
                         debugLog(`Skip ${schedule.name}: start/finish already in flight`);
                         continue;
                     }
 
-                    const isDue = scheduleService.isScheduleDue(schedule);
+                    const isDue = dueById.get(schedule.name) ?? scheduleService.isScheduleDue(schedule);
 
                     // POWER OUTAGE RECOVERY: Check if schedule is marked "running" but has no active commands
                     // This happens after power outage when activeModbusCommands was cleared on startup.
@@ -734,6 +745,7 @@ module.exports = function (RED: NodeAPI) {
                             unusedResetSteps = unusedReset.report.steps;
                         }
                         const { holdingCommands, coilCommands, configParameters } = scheduleService.mapScheduleToModbus(schedule);
+                        if (configParameters && configParameters.length > 0) configChangedThisTick = true;
 
                         const publishedConfigParams = [];
                         if (configParameters && configParameters.length > 0) {
@@ -867,6 +879,7 @@ module.exports = function (RED: NodeAPI) {
 
                         const statusChanged = hasStatusChanged(schedule.name, "finished");
                         const resetConfigValues = scheduleService.clearScheduleConfigValues(schedule.name);
+                        if (Object.keys(resetConfigValues).length > 0) configChangedThisTick = true;
                         await scheduleService.updateScheduleStatus(schedule, "finished");
                         clearStatusHistory(schedule.name);
 
@@ -912,6 +925,19 @@ module.exports = function (RED: NodeAPI) {
                     } else {
                         debugLog(`Schedule ${schedule.name} skipped (status: ${schedule.status}, due: ${isDue})`);
                     }
+                }
+
+                // Keep ThingsBoard/app in line with the config the controllers really use. A program hand-over publishes
+                // reset zeros and new values within the same second over two connections and ThingsBoard keeps whichever
+                // arrives last, so the app could show 0s/"Manual" while the gateway runs the right values.
+                const lastSnapshot = Number(globalContext.get("configSnapshotLastPublished") || 0);
+                if (configChangedThisTick || Date.now() - lastSnapshot >= CONFIG_SNAPSHOT_INTERVAL_MS) {
+                    globalContext.set("configSnapshotLastPublished", Date.now());
+                    const reason = configChangedThisTick ? "program change" : "periodic";
+                    setTimeout(() => {
+                        scheduleService.publishConfigSnapshot(thingsboardClient, emqxClient, reason)
+                            .catch((e: Error) => debugLog(`Config snapshot failed: ${e.message}`));
+                    }, configChangedThisTick ? CONFIG_SNAPSHOT_DELAY_MS : 0);
                 }
 
                 // AUTO-RECOVERY: Check for stuck 'running' schedules and try to recover
