@@ -8,6 +8,8 @@ const schedule_stale_guard_1 = require("./schedule-stale-guard");
 const client_registry_1 = __importDefault(require("../../core/client-registry"));
 const global_context_helper_1 = require("../../ultils/global-context-helper");
 module.exports = function (RED) {
+    const CONFIG_SNAPSHOT_DELAY_MS = 5000; // after a program change, so the snapshot arrives last
+    const CONFIG_SNAPSHOT_INTERVAL_MS = 10 * 60000;
     function ScheduleExecutorNode(config) {
         RED.nodes.createNode(this, config);
         const node = this;
@@ -559,6 +561,7 @@ module.exports = function (RED) {
                 // The DB returns rows grouped by plan id, so a day program ending at 17:00 could be finished
                 // after the night program starting at 17:00 and reset the night's config keys to 0.
                 const dueById = new Map(schedules.map((s) => [s.name, scheduleService.isScheduleDue(s)]));
+                let configChangedThisTick = false;
                 const endsFirst = (s) => (s.status === "running" && !dueById.get(s.name) ? 0 : 1);
                 schedules.sort((a, b) => endsFirst(a) - endsFirst(b));
                 for (const schedule of schedules) {
@@ -603,6 +606,8 @@ module.exports = function (RED) {
                             await scheduleService.resetModbusCommands(modbusClient, resetKeys);
                         }
                         const { holdingCommands, coilCommands, configParameters } = scheduleService.mapScheduleToModbus(schedule);
+                        if (configParameters && configParameters.length > 0)
+                            configChangedThisTick = true;
                         if (configParameters && configParameters.length > 0) {
                             // Clear dedup cache for config keys to ensure publish goes through
                             scheduleService.clearPublishedValueCacheForKeys(configParameters.map(cp => cp.key));
@@ -709,6 +714,8 @@ module.exports = function (RED) {
                         const statusChanged = hasStatusChanged(schedule.name, "finished");
                         // Reset config key values to falsy defaults and get the reset values for telemetry
                         const resetConfigValues = scheduleService.clearScheduleConfigValues(schedule.name);
+                        if (Object.keys(resetConfigValues).length > 0)
+                            configChangedThisTick = true;
                         // ALWAYS set to finished - prevents stuck "running" status and notification spam
                         await scheduleService.updateScheduleStatus(schedule, "finished");
                         // Clear status history after finish so next day's run will trigger notification
@@ -762,6 +769,18 @@ module.exports = function (RED) {
                     else {
                         debugLog(`Schedule ${schedule.name} skipped (status: ${schedule.status}, due: ${isDue})`);
                     }
+                }
+                // Keep ThingsBoard/app in line with the config the controllers really use. A program hand-over publishes
+                // reset zeros and new values within the same second over two connections and ThingsBoard keeps whichever
+                // arrives last, so the app could show 0s/"Manual" while the gateway runs the right values.
+                const lastSnapshot = Number(globalContext.get("configSnapshotLastPublished") || 0);
+                if (configChangedThisTick || Date.now() - lastSnapshot >= CONFIG_SNAPSHOT_INTERVAL_MS) {
+                    globalContext.set("configSnapshotLastPublished", Date.now());
+                    const reason = configChangedThisTick ? "program change" : "periodic";
+                    setTimeout(() => {
+                        scheduleService.publishConfigSnapshot(thingsboardClient, emqxClient, reason)
+                            .catch((e) => debugLog(`Config snapshot failed: ${e.message}`));
+                    }, configChangedThisTick ? CONFIG_SNAPSHOT_DELAY_MS : 0);
                 }
                 // AUTO-RECOVERY: Check for stuck 'running' schedules and try to recover
                 // This runs on every input trigger and handles cases where reset failed but devices were manually turned off

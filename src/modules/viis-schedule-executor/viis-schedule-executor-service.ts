@@ -2077,6 +2077,39 @@ export class ScheduleService {
         }
     }
 
+    /**
+     * Publish every setting the controllers use right now (config keys starting with "set_"), with the current time,
+     * to ThingsBoard and local EMQX. Called a few seconds after a program change and every 10 minutes, so the app
+     * shows what the gateway really runs even when two earlier messages arrived out of order.
+     */
+    async publishConfigSnapshot(
+        thingsboardClient: MqttClientCore,
+        emqxClient: MqttClientCore,
+        reason: string
+    ): Promise<void> {
+        const values = this.getConfigKeyValues();
+        const keys = Object.keys(values).filter((k) => k.startsWith("set_"));
+        if (keys.length === 0) return;
+        const payload: Record<string, any> = { ts: Date.now() };
+        for (const k of keys) payload[k] = values[k];
+        const payloadString = JSON.stringify(payload);
+        try {
+            await thingsboardClient.publish("v1/devices/me/telemetry", payloadString);
+        } catch (error) {
+            this.debugLog(`Config snapshot to ThingsBoard failed: ${(error as Error).message}`);
+        }
+        try {
+            const deviceId = this.globalHelper ? this.globalHelper.getEnvVar("DEVICE_ID", "unknown") : "unknown";
+            await emqxClient.publish(`viis/things/v2/${deviceId}/telemetry`, payloadString);
+        } catch (error) {
+            this.debugLog(`Config snapshot to EMQX failed: ${(error as Error).message}`);
+        }
+        this.updatePublishedValueCache(Object.fromEntries(keys.map((k) => [`config:${k}`, values[k]])));
+        if (this.node) {
+            this.node.warn(`📤 CONFIG SNAPSHOT published (${reason}): ${keys.length} settings`);
+        }
+    }
+
     // ==================== RESILIENCE METHODS ====================
 
     /**
