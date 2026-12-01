@@ -52,100 +52,102 @@ class ConfigService {
         }
     }
     /**
-     * Check if configuration is valid (all sections)
+     * Check if configuration is valid (all sections). Kept for callers that need one answer;
+     * the control cycle validates each section on its own so one bad value never stops the others.
      */
     isConfigValid() {
+        return this.isFanConfigValid() && this.isFanDaoConfigValid()
+            && this.isWaterPumpConfigValid() && this.isCurtainConfigValid();
+    }
+    /** Numbers may arrive as numeric strings or as booleans (a reset with an unknown type writes false). */
+    toNum(value) {
+        if (value === undefined || value === null || value === "")
+            return undefined;
+        if (typeof value === "boolean")
+            return value ? 1 : 0;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : NaN;
+    }
+    /**
+     * Problems of one section: key, value and the allowed values. Rules only apply to what is switched on,
+     * e.g. alternate group/time only in rotation mode, circulation-fan times only when circulation fans are on.
+     */
+    getSectionIssues(section) {
+        const config = this.getConfig();
+        const issues = [];
+        const v = (key) => this.toNum(config[key]);
+        const check = (key, ok, allowed) => {
+            const n = v(key);
+            if (n !== undefined && !ok(n))
+                issues.push({ section, key, value: config[key], allowed });
+        };
+        const oneOf = (list) => (n) => list.includes(n);
+        const range = (lo, hi) => (n) => n >= lo && n <= hi;
+        const positive = (n) => n > 0;
+        const nonNegative = (n) => n >= 0;
+        if (section === "fan") {
+            check("set_mode_fan", oneOf([0, 1]), "0 (tắt) hoặc 1 (bật)");
+            if (v("set_mode_fan") !== 1)
+                return issues;
+            check("set_auto_mode_fan", oneOf([0, 1]), "0 (theo ngưỡng) hoặc 1 (luân phiên)");
+            for (const k of ["set_k1_fan", "set_k2_fan", "set_k3_fan", "set_k4_fan"])
+                check(k, range(0, 100), "0–100");
+            if (v("set_auto_mode_fan") === 1) {
+                check("set_gr_alternate_fan", oneOf([1, 2, 3, 4, 6]), "1, 2, 3, 4 hoặc 6 quạt mỗi nhóm");
+                check("set_time_alternate_fan", positive, "lớn hơn 0 phút");
+            }
+        }
+        else if (section === "fanDao") {
+            check("set_mode_fan_dao", oneOf([0, 1]), "0 (tắt) hoặc 1 (bật)");
+            if (v("set_mode_fan_dao") !== 1)
+                return issues;
+            check("set_auto_mode_fan_dao", oneOf([0, 1, 2]), "1 (đồng bộ) hoặc 2 (cuốn chiếu)");
+            check("set_time_fan_dao_on", positive, "lớn hơn 0 phút");
+            check("set_time_fan_dao_off", positive, "lớn hơn 0 phút");
+        }
+        else if (section === "waterPump") {
+            check("set_mode_tuong_nuoc", oneOf([0, 1]), "0 (tắt) hoặc 1 (bật)");
+            check("set_threshold_low_water_bump", range(0, 100), "0–100");
+            check("set_threshold_high_water_bump", range(0, 100), "0–100");
+        }
+        else if (section === "curtain") {
+            check("set_mode_luoi", oneOf([0, 1]), "0 hoặc 1");
+            for (const i of [1, 2, 3, 4]) {
+                check(`set_light_dai_luoi_${i}`, nonNegative, ">= 0");
+                check(`set_light_thu_luoi_${i}`, nonNegative, ">= 0");
+                check(`set_tolerance_light_luoi_${i}`, nonNegative, ">= 0");
+            }
+        }
+        return issues;
+    }
+    isSectionValid(section) {
         try {
-            return this.isFanConfigValid() && this.isWaterPumpConfigValid() && this.isCurtainConfigValid();
+            const issues = this.getSectionIssues(section);
+            if (issues.length > 0) {
+                this.logger.warn(`Invalid ${section} config: ${issues.map(i => `${i.key}=${JSON.stringify(i.value)} (cần ${i.allowed})`).join("; ")}`);
+            }
+            return issues.length === 0;
         }
         catch (error) {
-            this.logger.error(`Configuration validation error: ${error.message}`);
+            this.logger.error(`${section} config validation error: ${error.message}`);
             return false;
         }
     }
-    /**
-     * Check if fan configuration is valid
-     */
+    /** Big fans (circulation fans are a separate section). */
     isFanConfigValid() {
-        try {
-            const config = this.getConfig();
-            const checks = [
-                config.set_mode_fan === undefined || [0, 1].includes(config.set_mode_fan),
-                config.set_auto_mode_fan === undefined || [0, 1].includes(config.set_auto_mode_fan),
-                config.set_k1_fan === undefined || (config.set_k1_fan >= 0 && config.set_k1_fan <= 100),
-                config.set_k2_fan === undefined || (config.set_k2_fan >= 0 && config.set_k2_fan <= 100),
-                config.set_k3_fan === undefined || (config.set_k3_fan >= 0 && config.set_k3_fan <= 100),
-                config.set_k4_fan === undefined || (config.set_k4_fan >= 0 && config.set_k4_fan <= 100),
-                config.set_auto_mode_fan_dao === undefined || [0, 1, 2].includes(config.set_auto_mode_fan_dao),
-                config.set_gr_alternate_fan === undefined || [1, 2, 3, 4, 6].includes(config.set_gr_alternate_fan),
-                config.set_time_alternate_fan === undefined || config.set_time_alternate_fan > 0,
-                config.set_time_fan_dao_on === undefined || config.set_time_fan_dao_on > 0,
-                config.set_time_fan_dao_off === undefined || config.set_time_fan_dao_off > 0,
-            ];
-            const isValid = checks.every(check => check);
-            if (!isValid) {
-                this.logger.warn("Fan configuration validation failed");
-            }
-            return isValid;
-        }
-        catch (error) {
-            this.logger.error(`Fan config validation error: ${error.message}`);
-            return false;
-        }
+        return this.isSectionValid("fan");
     }
-    /**
-     * Check if water pump configuration is valid
-     */
+    /** Circulation fans (quạt đảo). */
+    isFanDaoConfigValid() {
+        return this.isSectionValid("fanDao");
+    }
+    /** Wall pump (tường nước). */
     isWaterPumpConfigValid() {
-        try {
-            const config = this.getConfig();
-            const checks = [
-                config.set_mode_tuong_nuoc === undefined || [0, 1].includes(config.set_mode_tuong_nuoc),
-                config.set_threshold_low_water_bump === undefined || (config.set_threshold_low_water_bump >= 0 && config.set_threshold_low_water_bump <= 100),
-                config.set_threshold_high_water_bump === undefined || (config.set_threshold_high_water_bump >= 0 && config.set_threshold_high_water_bump <= 100),
-            ];
-            const isValid = checks.every(check => check);
-            if (!isValid) {
-                this.logger.warn("Water pump configuration validation failed");
-            }
-            return isValid;
-        }
-        catch (error) {
-            this.logger.error(`Water pump config validation error: ${error.message}`);
-            return false;
-        }
+        return this.isSectionValid("waterPump");
     }
-    /**
-     * Check if curtain configuration is valid
-     */
+    /** Curtains (lưới). */
     isCurtainConfigValid() {
-        try {
-            const config = this.getConfig();
-            const checks = [
-                config.set_mode_luoi === undefined || [0, 1].includes(config.set_mode_luoi),
-                config.set_light_dai_luoi_1 === undefined || config.set_light_dai_luoi_1 >= 0,
-                config.set_light_thu_luoi_1 === undefined || config.set_light_thu_luoi_1 >= 0,
-                config.set_light_dai_luoi_2 === undefined || config.set_light_dai_luoi_2 >= 0,
-                config.set_light_thu_luoi_2 === undefined || config.set_light_thu_luoi_2 >= 0,
-                config.set_light_dai_luoi_3 === undefined || config.set_light_dai_luoi_3 >= 0,
-                config.set_light_thu_luoi_3 === undefined || config.set_light_thu_luoi_3 >= 0,
-                config.set_light_dai_luoi_4 === undefined || config.set_light_dai_luoi_4 >= 0,
-                config.set_light_thu_luoi_4 === undefined || config.set_light_thu_luoi_4 >= 0,
-                config.set_tolerance_light_luoi_1 === undefined || config.set_tolerance_light_luoi_1 >= 0,
-                config.set_tolerance_light_luoi_2 === undefined || config.set_tolerance_light_luoi_2 >= 0,
-                config.set_tolerance_light_luoi_3 === undefined || config.set_tolerance_light_luoi_3 >= 0,
-                config.set_tolerance_light_luoi_4 === undefined || config.set_tolerance_light_luoi_4 >= 0,
-            ];
-            const isValid = checks.every(check => check);
-            if (!isValid) {
-                this.logger.warn("Curtain configuration validation failed");
-            }
-            return isValid;
-        }
-        catch (error) {
-            this.logger.error(`Curtain config validation error: ${error.message}`);
-            return false;
-        }
+        return this.isSectionValid("curtain");
     }
     /**
      * Get a specific configuration value

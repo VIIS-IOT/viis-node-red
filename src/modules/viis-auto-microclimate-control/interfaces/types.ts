@@ -272,6 +272,8 @@ export interface IConfigService {
     getConfig(): AutoControlConfig;
     isConfigValid(): boolean;
     isFanConfigValid(): boolean;
+    isFanDaoConfigValid(): boolean;
+    getSectionIssues?(section: "fan" | "fanDao" | "waterPump" | "curtain"): Array<{ section: any; key: string; value: any; allowed: string }>;
     isWaterPumpConfigValid(): boolean;
     isCurtainConfigValid(): boolean;
     getConfigValue<T>(key: keyof AutoControlConfig): T | undefined;
@@ -302,6 +304,7 @@ export interface IFanControlService {
     processRotationMode(config: AutoControlConfig): Promise<ControlAction[]>;
     processThresholdMode(config: AutoControlConfig, sensorData: SensorData): Promise<ControlAction[]>;
     getFanGroups(groupSize: number): string[][];
+    processCirculationFanControl?(config: AutoControlConfig): Promise<ControlAction[]>;
 }
 
 // Water pump control service interface

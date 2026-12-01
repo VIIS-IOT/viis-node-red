@@ -360,7 +360,8 @@ describe("Temporal Transition Tests — Temperature Changes Over Time", () => {
             const sensorData = sensorService.getSensorData()!;
             const deviceStatus = sensorService.getDeviceStatus()!;
 
-            const fanActions = await fanService.processFanControl(config, sensorData, deviceStatus);
+            // circulation fans are their own control section
+            const fanActions = await fanService.processCirculationFanControl(config);
             const fanDaoOn = fanActions.filter(a => a.deviceKey.startsWith("quat_dao_") && a.value === true).length;
             expect(fanDaoOn).toBe(3); // All 3 fan dao ON
         });
