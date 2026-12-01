@@ -17,6 +17,8 @@ jest.mock('../../../core/client-registry', () => {
         waitForConnection = async () => undefined;
         subscribe = jest.fn(async () => undefined);
         resetCircuitBreaker = () => undefined;
+        // feature/fertigation's close handler still disconnects the client it was given.
+        disconnect = jest.fn();
         getDiagnosticState = () => ({ connected: true });
         publish = async (topic: string, payload: string) => { this.publications.push({ topic, payload: JSON.parse(payload) }); };
     }
