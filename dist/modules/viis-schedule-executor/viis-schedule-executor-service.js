@@ -56,6 +56,8 @@ const resilience_utils_1 = require("./resilience-utils");
 const axios_1 = __importStar(require("axios"));
 const uuid_1 = require("uuid");
 // require('dotenv').config();
+/** Local EMQX topic prefix for the copy of each schedule notice read by local screens. */
+const LOCAL_NOTICE_TOPIC_PREFIX = "viis/local-alarm/";
 /**
  * Configuration parameter keys that should be excluded from command overlap checking.
  * These parameters are stored in global context and do not conflict with Modbus commands.
@@ -108,6 +110,8 @@ let ScheduleService = class ScheduleService {
         };
         this.CONFIG_KEY_VALUES_UPDATED_AT = "configKeyValuesUpdatedAt";
         this.PUBLISHED_VALUE_CACHE_KEY = "scheduleExecutorPublishedValueCache";
+        // Local EMQX client for the copy of each schedule notice that local screens read (set by the node)
+        this.localNoticeClient = null;
         this.node = node;
         this.verifyAfterWrite = verifyAfterWrite; // Store verifyAfterWrite setting
         this.debugEnable = debugEnable; // Store debugEnable setting from node config
@@ -2028,37 +2032,44 @@ let ScheduleService = class ScheduleService {
             }
         }
     }
+    /** Set the local EMQX client used to copy schedule notices to local screens (null turns the copy off). */
+    setLocalNoticeClient(client) {
+        this.localNoticeClient = client;
+    }
+    /**
+     * Publish a copy of a backend notification payload to local EMQX `viis/local-alarm/<deviceId>`.
+     * Skipped when there is no client or it is offline (publish() would wait for the connection).
+     * Never awaited and never throws, so schedule control and the backend call are not affected.
+     */
+    publishLocalNotice(deviceId, payload) {
+        const client = this.localNoticeClient;
+        try {
+            if (!client || !client.isConnected()) {
+                this.debugLog(`Local notice copy skipped (local MQTT not connected): ${payload.tb_alarm_id}`);
+                return;
+            }
+            const topic = `${LOCAL_NOTICE_TOPIC_PREFIX}${deviceId}`;
+            client.publish(topic, JSON.stringify(payload)).catch((error) => {
+                this.debugLog(`Local notice copy failed: ${error.message}`);
+            });
+        }
+        catch (error) {
+            this.debugLog(`Local notice copy failed: ${error.message}`);
+        }
+    }
     /**
      * Send notification to backend via HTTP API
      * This bypasses MQTT ThingsBoard and sends directly to backend
-     * Note: Error notifications (success=false) are only sent when debugEnable is true
+     * Note: Error notifications (success=false) are only sent to the backend when debugEnable is true.
+     * Every notification (errors included) is also copied to local EMQX `viis/local-alarm/<deviceId>`
+     * for local screens, without waiting (see publishLocalNotice).
      */
     async sendNotificationToBackend(schedule, action, success = true, options) {
         var _a, _b;
         const { maxRetries = 3, baseDelay = 1000, timeout = 10000 } = options || {};
-        // Skip error notifications when debug is disabled
-        if (!success && !this.debugEnable) {
-            if (this.node) {
-                this.node.warn(`⚠️ Error notification skipped (debug disabled): ${schedule.name} | Action: ${action}`);
-            }
-            return true; // Return true to indicate "success" (notification intentionally skipped)
-        }
-        // Get backend URL and device access token from global context
-        const backendUrl = this.globalHelper
-            ? this.globalHelper.getEnvVar('VIIS_BACKEND', '')
-            : '';
-        const deviceAccessToken = this.globalHelper
-            ? this.globalHelper.getEnvVar('DEVICE_ACCESS_TOKEN', '')
-            : '';
         const deviceId = this.globalHelper
             ? this.globalHelper.getEnvVar('DEVICE_ID', 'unknown')
             : 'unknown';
-        if (!backendUrl || !deviceAccessToken) {
-            if (this.node) {
-                this.node.warn('⚠️ HTTP NOTIFICATION SKIPPED: Missing VIIS_BACKEND or DEVICE_ACCESS_TOKEN');
-            }
-            return false;
-        }
         const isStart = action === 'start';
         // Set severity to 'error' for ANY failure (start or end)
         const severity = !success ? 'error' : 'notification';
@@ -2108,6 +2119,29 @@ let ScheduleService = class ScheduleService {
             clear_by_user_id: '',
             entity: deviceId
         };
+        // Copy for local screens. Fire-and-forget: never waits, never throws, and is sent even when the
+        // backend call below is skipped or fails (failures matter most to the operator at the screen).
+        this.publishLocalNotice(deviceId, payload);
+        // Skip error notifications when debug is disabled
+        if (!success && !this.debugEnable) {
+            if (this.node) {
+                this.node.warn(`⚠️ Error notification skipped (debug disabled): ${schedule.name} | Action: ${action}`);
+            }
+            return true; // Return true to indicate "success" (notification intentionally skipped)
+        }
+        // Get backend URL and device access token from global context
+        const backendUrl = this.globalHelper
+            ? this.globalHelper.getEnvVar('VIIS_BACKEND', '')
+            : '';
+        const deviceAccessToken = this.globalHelper
+            ? this.globalHelper.getEnvVar('DEVICE_ACCESS_TOKEN', '')
+            : '';
+        if (!backendUrl || !deviceAccessToken) {
+            if (this.node) {
+                this.node.warn('⚠️ HTTP NOTIFICATION SKIPPED: Missing VIIS_BACKEND or DEVICE_ACCESS_TOKEN');
+            }
+            return false;
+        }
         const url = `${backendUrl}/api/v2/alarm/notification-by-token`;
         try {
             await this.executeWithResilience(async () => {

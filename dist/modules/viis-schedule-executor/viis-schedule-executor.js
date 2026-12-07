@@ -276,6 +276,8 @@ module.exports = function (RED) {
                 const thingsboardClient = await client_registry_1.default.getThingsboardMqttClient(thingsboardConfig, node);
                 const emqxClient = await client_registry_1.default.getLocalMqttClient(emqxConfig, node);
                 debugLog(`MQTT TB connected: ${thingsboardClient.isConnected()}, EMQX connected: ${emqxClient.isConnected()}`);
+                // Schedule notices sent to the backend are also copied to local EMQX for local screens
+                scheduleService.setLocalNoticeClient(emqxClient);
                 client_registry_1.default.logConnectionCounts(node);
                 // Check and clear overrides if no schedules are running
                 const activeModbusCommands = node.context().global.get("activeModbusCommands") || {};

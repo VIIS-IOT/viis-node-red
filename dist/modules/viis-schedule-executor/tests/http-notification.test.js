@@ -262,6 +262,43 @@ describe('HTTP Notification to Backend', () => {
             expect(mockNode.warn).toHaveBeenCalledWith(expect.stringContaining('HTTP NOTIFICATION FAILED'));
         }, 10000);
     });
+    describe('local screen copy (viis/local-alarm/<deviceId>)', () => {
+        const localClient = (publish, connected = true) => ({ isConnected: () => connected, publish });
+        test('publishes the exact backend payload locally and leaves the backend call unchanged', async () => {
+            mockedAxios.post.mockResolvedValue({ status: 200, data: {} });
+            const publish = jest.fn().mockResolvedValue(undefined);
+            scheduleService.setLocalNoticeClient(localClient(publish));
+            const result = await scheduleService.sendNotificationToBackend(createTestSchedule(), 'end', true);
+            expect(result).toBe(true);
+            expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+            const [url, backendPayload, config] = mockedAxios.post.mock.calls[0];
+            expect(url).toBe('https://iot.viis.tech/api/v2/alarm/notification-by-token');
+            expect(config).toEqual(expect.objectContaining({ params: { device_access_token: 'test-token-123' } }));
+            expect(publish).toHaveBeenCalledTimes(1);
+            expect(publish.mock.calls[0][0]).toBe('viis/local-alarm/device-001');
+            expect(JSON.parse(publish.mock.calls[0][1])).toEqual(backendPayload);
+        });
+        test('local MQTT failures or skipped backend errors never change the result', async () => {
+            mockedAxios.post.mockResolvedValue({ status: 200, data: {} });
+            const schedule = createTestSchedule();
+            // Local publish rejects: backend still sent, result true
+            scheduleService.setLocalNoticeClient(localClient(jest.fn().mockRejectedValue(new Error('broker down'))));
+            await expect(scheduleService.sendNotificationToBackend(schedule, 'start', true)).resolves.toBe(true);
+            // Local client offline: no publish (it would wait for the connection), backend still sent
+            const offlinePublish = jest.fn();
+            scheduleService.setLocalNoticeClient(localClient(offlinePublish, false));
+            await expect(scheduleService.sendNotificationToBackend(schedule, 'start', true)).resolves.toBe(true);
+            expect(offlinePublish).not.toHaveBeenCalled();
+            expect(mockedAxios.post).toHaveBeenCalledTimes(2);
+            // Debug disabled: failure is still skipped for the backend (returns true), but copied locally
+            const noDebug = new viis_schedule_executor_service_1.ScheduleService(mockNode, true, false);
+            const publish = jest.fn().mockResolvedValue(undefined);
+            noDebug.setLocalNoticeClient(localClient(publish));
+            await expect(noDebug.sendNotificationToBackend(schedule, 'end', false)).resolves.toBe(true);
+            expect(mockedAxios.post).toHaveBeenCalledTimes(2);
+            expect(JSON.parse(publish.mock.calls[0][1])).toEqual(expect.objectContaining({ severity: 'error', alarm_status: 'Clear', message_key: 'iot.notification.schedule.failed' }));
+        });
+    });
     describe('sendNotificationDual', () => {
         let mockThingsboardClient;
         let mockEmqxClient;

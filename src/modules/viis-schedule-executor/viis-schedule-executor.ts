@@ -312,6 +312,8 @@ module.exports = function (RED: NodeAPI) {
                 const thingsboardClient: MqttClientCore = await ClientRegistry.getThingsboardMqttClient(thingsboardConfig, node);
                 const emqxClient: MqttClientCore = await ClientRegistry.getLocalMqttClient(emqxConfig, node);
                 debugLog(`MQTT TB connected: ${thingsboardClient.isConnected()}, EMQX connected: ${emqxClient.isConnected()}`);
+                // Schedule notices sent to the backend are also copied to local EMQX for local screens
+                scheduleService.setLocalNoticeClient(emqxClient);
 
                 ClientRegistry.logConnectionCounts(node);
 
