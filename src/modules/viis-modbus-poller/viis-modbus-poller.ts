@@ -10,6 +10,7 @@ import { resolvePollerConfig } from "./services/config-resolver";
 import { validateResolvedConfig } from "./services/config-validator";
 import { getPollTargets, mergeBoardMappings, mergePollTickResults } from "./services/multi-board-poll";
 import { runPollTick } from "./services/poll-runner";
+import { applyIdleGate, createIdleGateState, parseIdlePublishConfig, resolveGatedKeys } from "./services/idle-publish-gate";
 import { BoardMappings, PollingConfig, ResolvedPollerConfig } from "./types";
 
 interface ViisModbusPollerNodeDef extends NodeDef {
@@ -304,26 +305,42 @@ function writeLatestGlobalState(
 function buildTelemetryMessages(
   config: ResolvedPollerConfig,
   changedData: Record<string, TelemetryValue>,
+  cloudData: Record<string, TelemetryValue>,
   pollDurationMs: number | null,
 ) {
   const ts = Date.now();
-  const values: Record<string, TelemetryValue> =
-    pollDurationMs === null ? { ...changedData } : { ...changedData, _poll_duration_ms: pollDurationMs };
+  const withDiagnostics = (data: Record<string, TelemetryValue>): Record<string, TelemetryValue> =>
+    pollDurationMs === null ? { ...data } : { ...data, _poll_duration_ms: pollDurationMs };
+  const values = withDiagnostics(changedData);
 
   return [
-    {
-      topic: `v1/devices/me/telemetry/${config.deviceId}`,
-      payload: { ...values, ts },
-      qos: 0,
-      retain: false,
-    },
-    {
-      topic: "v1/devices/me/telemetry",
-      payload: { ts, values },
-      qos: 0,
-      retain: false,
-    },
+    Object.keys(changedData).length > 0
+      ? {
+        topic: `v1/devices/me/telemetry/${config.deviceId}`,
+        payload: { ...values, ts },
+        qos: 0,
+        retain: false,
+      }
+      : null,
+    Object.keys(cloudData).length > 0
+      ? {
+        topic: "v1/devices/me/telemetry",
+        payload: { ts, values: withDiagnostics(cloudData) },
+        qos: 0,
+        retain: false,
+      }
+      : null,
   ];
+}
+
+/** Every key's latest value as on-gateway logic sees it (globals), for the idle gate's active test. */
+function readCurrentValues(globalContext: any): Record<string, unknown> {
+  return {
+    ...(globalContext.get(GLOBAL_CONTEXT_KEYS.HOLDING_REGISTER_DATA) || {}),
+    ...(globalContext.get(GLOBAL_CONTEXT_KEYS.INPUT_REGISTER_DATA) || {}),
+    ...(globalContext.get(GLOBAL_CONTEXT_KEYS.DISCRETE_INPUT_DATA) || {}),
+    ...(globalContext.get(GLOBAL_CONTEXT_KEYS.COIL_REGISTER_DATA) || {}),
+  };
 }
 
 module.exports = function registerViisModbusPoller(RED: NodeAPI) {
@@ -336,6 +353,7 @@ module.exports = function registerViisModbusPoller(RED: NodeAPI) {
     const publishedState: Record<string, TelemetryValue> = {};
     const lastPollTimes: Record<string, number> = {};
     const emittedWarnings = new Set<string>();
+    const idleGateState = createIdleGateState();
 
     let firstSuccessfulRead = true;
     let pollInProgress = 0;
@@ -507,8 +525,22 @@ module.exports = function registerViisModbusPoller(RED: NodeAPI) {
         }
 
         const changedCount = Object.keys(result.changedData).length;
+        const idleConfig = parseIdlePublishConfig(resolvedConfig.idlePublish);
+        const cloudData = idleConfig
+          ? applyIdleGate({
+            config: idleConfig,
+            gatedKeys: resolveGatedKeys(idleConfig, resolvedConfig.pollingConfig),
+            state: idleGateState,
+            currentValues: readCurrentValues(node.context().global),
+            latestData: result.latestData,
+            changedData: result.changedData,
+            thresholds: resolvedConfig.thresholds,
+            now: Date.now(),
+          }).values
+          : result.changedData;
+        const cloudCount = Object.keys(cloudData).length;
 
-        if (changedCount === 0) {
+        if (changedCount === 0 && cloudCount === 0) {
           const statusText = result.diagnostics.errorCount > 0 ? "No changes, read errors" : "No changes";
           node.status({
             fill: result.diagnostics.errorCount > 0 ? "yellow" : "grey",
@@ -524,11 +556,12 @@ module.exports = function registerViisModbusPoller(RED: NodeAPI) {
         const [localMessage, thingsboardMessage] = buildTelemetryMessages(
           resolvedConfig,
           result.changedData,
+          cloudData,
           options.enableDiagnostics ? Date.now() - startedAt : null,
         );
         const statusText = result.diagnostics.errorCount > 0
-          ? `Published ${changedCount} keys, ${result.diagnostics.errorCount} errors`
-          : `Published ${changedCount} keys`;
+          ? `Published ${changedCount} keys (cloud ${cloudCount}), ${result.diagnostics.errorCount} errors`
+          : `Published ${changedCount} keys (cloud ${cloudCount})`;
 
         node.status({
           fill: result.diagnostics.errorCount > 0 ? "yellow" : "green",

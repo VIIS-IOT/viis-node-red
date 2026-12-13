@@ -37,6 +37,8 @@ export interface ResolvedPollerConfig {
   thresholds: Record<string, number>;
   scaleConfigs: ScaleConfig[];
   boards?: ResolvedBoardPollConfig[];
+  /** Raw idle publish gate config (global `modbus_idle_publish`); parsed by services/idle-publish-gate. */
+  idlePublish?: unknown;
 }
 
 export interface AddressRange {

@@ -230,5 +230,12 @@ export function resolvePollerConfig(
     ),
     scaleConfigs: readScaleConfigs(nodeConfig, globalContext),
     boards,
+    // env-loader flattens unknown device1.json sections: {"modbusIdlePublish": {"MODBUS_IDLE_PUBLISH": {...}}}
+    // ends up as global `modbus_idle_publish`.
+    idlePublish: readConfigObject<unknown>(
+      globalContext,
+      ["modbusIdlePublish", "modbus_idle_publish", "MODBUS_IDLE_PUBLISH"],
+      undefined,
+    ),
   };
 }

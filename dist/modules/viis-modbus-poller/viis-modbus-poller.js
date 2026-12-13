@@ -11,6 +11,7 @@ const config_resolver_1 = require("./services/config-resolver");
 const config_validator_1 = require("./services/config-validator");
 const multi_board_poll_1 = require("./services/multi-board-poll");
 const poll_runner_1 = require("./services/poll-runner");
+const idle_publish_gate_1 = require("./services/idle-publish-gate");
 const DEFAULT_POLLER_OPTIONS = {
     maxGap: 5,
     maxCoilsPerRead: 64,
@@ -175,23 +176,32 @@ function writeLatestGlobalState(globalContext, config, latestData) {
  * Local EMQX keeps the flat `{...values, ts}` shape its consumers read. ThingsBoard gets `{ts, values}`, so `ts` is
  * the sample time and not a telemetry key. `_poll_duration_ms` is a diagnostic and only rides along when enabled.
  */
-function buildTelemetryMessages(config, changedData, pollDurationMs) {
+function buildTelemetryMessages(config, changedData, cloudData, pollDurationMs) {
     const ts = Date.now();
-    const values = pollDurationMs === null ? Object.assign({}, changedData) : Object.assign(Object.assign({}, changedData), { _poll_duration_ms: pollDurationMs });
+    const withDiagnostics = (data) => pollDurationMs === null ? Object.assign({}, data) : Object.assign(Object.assign({}, data), { _poll_duration_ms: pollDurationMs });
+    const values = withDiagnostics(changedData);
     return [
-        {
-            topic: `v1/devices/me/telemetry/${config.deviceId}`,
-            payload: Object.assign(Object.assign({}, values), { ts }),
-            qos: 0,
-            retain: false,
-        },
-        {
-            topic: "v1/devices/me/telemetry",
-            payload: { ts, values },
-            qos: 0,
-            retain: false,
-        },
+        Object.keys(changedData).length > 0
+            ? {
+                topic: `v1/devices/me/telemetry/${config.deviceId}`,
+                payload: Object.assign(Object.assign({}, values), { ts }),
+                qos: 0,
+                retain: false,
+            }
+            : null,
+        Object.keys(cloudData).length > 0
+            ? {
+                topic: "v1/devices/me/telemetry",
+                payload: { ts, values: withDiagnostics(cloudData) },
+                qos: 0,
+                retain: false,
+            }
+            : null,
     ];
+}
+/** Every key's latest value as on-gateway logic sees it (globals), for the idle gate's active test. */
+function readCurrentValues(globalContext) {
+    return Object.assign(Object.assign(Object.assign(Object.assign({}, (globalContext.get(viis_telemetry_constants_1.GLOBAL_CONTEXT_KEYS.HOLDING_REGISTER_DATA) || {})), (globalContext.get(viis_telemetry_constants_1.GLOBAL_CONTEXT_KEYS.INPUT_REGISTER_DATA) || {})), (globalContext.get(viis_telemetry_constants_1.GLOBAL_CONTEXT_KEYS.DISCRETE_INPUT_DATA) || {})), (globalContext.get(viis_telemetry_constants_1.GLOBAL_CONTEXT_KEYS.COIL_REGISTER_DATA) || {}));
 }
 module.exports = function registerViisModbusPoller(RED) {
     function ViisModbusPollerNode(config) {
@@ -202,6 +212,7 @@ module.exports = function registerViisModbusPoller(RED) {
         const publishedState = {};
         const lastPollTimes = {};
         const emittedWarnings = new Set();
+        const idleGateState = (0, idle_publish_gate_1.createIdleGateState)();
         let firstSuccessfulRead = true;
         let pollInProgress = 0;
         const boardClients = new Map();
@@ -325,7 +336,21 @@ module.exports = function registerViisModbusPoller(RED) {
                     writeLatestGlobalState(node.context().global, Object.assign(Object.assign({}, resolvedConfig), { mappings: (0, multi_board_poll_1.mergeBoardMappings)(targets.map((board) => board.mappings)) }), result.latestData);
                 }
                 const changedCount = Object.keys(result.changedData).length;
-                if (changedCount === 0) {
+                const idleConfig = (0, idle_publish_gate_1.parseIdlePublishConfig)(resolvedConfig.idlePublish);
+                const cloudData = idleConfig
+                    ? (0, idle_publish_gate_1.applyIdleGate)({
+                        config: idleConfig,
+                        gatedKeys: (0, idle_publish_gate_1.resolveGatedKeys)(idleConfig, resolvedConfig.pollingConfig),
+                        state: idleGateState,
+                        currentValues: readCurrentValues(node.context().global),
+                        latestData: result.latestData,
+                        changedData: result.changedData,
+                        thresholds: resolvedConfig.thresholds,
+                        now: Date.now(),
+                    }).values
+                    : result.changedData;
+                const cloudCount = Object.keys(cloudData).length;
+                if (changedCount === 0 && cloudCount === 0) {
                     const statusText = result.diagnostics.errorCount > 0 ? "No changes, read errors" : "No changes";
                     node.status({
                         fill: result.diagnostics.errorCount > 0 ? "yellow" : "grey",
@@ -337,10 +362,10 @@ module.exports = function registerViisModbusPoller(RED) {
                     return;
                 }
                 Object.assign(publishedState, result.changedData);
-                const [localMessage, thingsboardMessage] = buildTelemetryMessages(resolvedConfig, result.changedData, options.enableDiagnostics ? Date.now() - startedAt : null);
+                const [localMessage, thingsboardMessage] = buildTelemetryMessages(resolvedConfig, result.changedData, cloudData, options.enableDiagnostics ? Date.now() - startedAt : null);
                 const statusText = result.diagnostics.errorCount > 0
-                    ? `Published ${changedCount} keys, ${result.diagnostics.errorCount} errors`
-                    : `Published ${changedCount} keys`;
+                    ? `Published ${changedCount} keys (cloud ${cloudCount}), ${result.diagnostics.errorCount} errors`
+                    : `Published ${changedCount} keys (cloud ${cloudCount})`;
                 node.status({
                     fill: result.diagnostics.errorCount > 0 ? "yellow" : "green",
                     shape: "dot",
