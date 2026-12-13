@@ -9,6 +9,7 @@ import { PollerDiagnostics } from "./services/diagnostics";
 import { resolvePollerConfig } from "./services/config-resolver";
 import { validateResolvedConfig } from "./services/config-validator";
 import { runPollTick } from "./services/poll-runner";
+import { applyIdleGate, createIdleGateState, parseIdlePublishConfig, resolveGatedKeys } from "./services/idle-publish-gate";
 import { BoardMappings, PollingConfig, ResolvedPollerConfig } from "./types";
 
 interface ViisModbusPollerNodeDef extends NodeDef {
@@ -291,28 +292,39 @@ function writeLatestGlobalState(
 function buildTelemetryMessages(
   config: ResolvedPollerConfig,
   changedData: Record<string, TelemetryValue>,
+  cloudData: Record<string, TelemetryValue>,
   pollDurationMs: number,
 ) {
-  const payload = {
-    ...changedData,
-    ts: Date.now(),
-    _poll_duration_ms: pollDurationMs,
-  };
+  const ts = Date.now();
 
+  // Same flat payload shape as before; the ThingsBoard output may now carry fewer keys (idle publish gate).
   return [
-    {
-      topic: `v1/devices/me/telemetry/${config.deviceId}`,
-      payload,
-      qos: 0,
-      retain: false,
-    },
-    {
-      topic: "v1/devices/me/telemetry",
-      payload,
-      qos: 0,
-      retain: false,
-    },
+    Object.keys(changedData).length > 0
+      ? {
+        topic: `v1/devices/me/telemetry/${config.deviceId}`,
+        payload: { ...changedData, ts, _poll_duration_ms: pollDurationMs },
+        qos: 0,
+        retain: false,
+      }
+      : null,
+    Object.keys(cloudData).length > 0
+      ? {
+        topic: "v1/devices/me/telemetry",
+        payload: { ...cloudData, ts, _poll_duration_ms: pollDurationMs },
+        qos: 0,
+        retain: false,
+      }
+      : null,
   ];
+}
+
+/** Every key's latest value as the poller wrote it to globals, for the idle gate's active test. */
+function readCurrentValues(globalContext: any): Record<string, unknown> {
+  return {
+    ...(globalContext.get(GLOBAL_CONTEXT_KEYS.HOLDING_REGISTER_DATA) || {}),
+    ...(globalContext.get(GLOBAL_CONTEXT_KEYS.INPUT_REGISTER_DATA) || {}),
+    ...(globalContext.get(GLOBAL_CONTEXT_KEYS.COIL_REGISTER_DATA) || {}),
+  };
 }
 
 module.exports = function registerViisModbusPoller(RED: NodeAPI) {
@@ -324,6 +336,7 @@ module.exports = function registerViisModbusPoller(RED: NodeAPI) {
     const previousState: Record<string, TelemetryValue> = {};
     const lastPollTimes: Record<string, number> = {};
     const emittedWarnings = new Set<string>();
+    const idleGateState = createIdleGateState();
 
     let firstSuccessfulRead = true;
     let pollInProgress = 0;
@@ -462,8 +475,22 @@ module.exports = function registerViisModbusPoller(RED: NodeAPI) {
         }
 
         const changedCount = Object.keys(result.changedData).length;
+        const idleConfig = parseIdlePublishConfig(resolvedConfig.idlePublish);
+        const cloudData = idleConfig
+          ? applyIdleGate({
+            config: idleConfig,
+            gatedKeys: resolveGatedKeys(idleConfig, resolvedConfig.pollingConfig),
+            state: idleGateState,
+            currentValues: readCurrentValues(node.context().global),
+            latestData: result.latestData,
+            changedData: result.changedData,
+            thresholds: resolvedConfig.thresholds,
+            now: Date.now(),
+          }).values
+          : result.changedData;
+        const cloudCount = Object.keys(cloudData).length;
 
-        if (changedCount === 0) {
+        if (changedCount === 0 && cloudCount === 0) {
           const statusText = result.diagnostics.errorCount > 0 ? "No changes, read errors" : "No changes";
           node.status({
             fill: result.diagnostics.errorCount > 0 ? "yellow" : "grey",
@@ -478,11 +505,12 @@ module.exports = function registerViisModbusPoller(RED: NodeAPI) {
         const [localMessage, thingsboardMessage] = buildTelemetryMessages(
           resolvedConfig,
           result.changedData,
+          cloudData,
           Date.now() - startedAt,
         );
         const statusText = result.diagnostics.errorCount > 0
-          ? `Published ${changedCount} keys, ${result.diagnostics.errorCount} errors`
-          : `Published ${changedCount} keys`;
+          ? `Published ${changedCount} keys (cloud ${cloudCount}), ${result.diagnostics.errorCount} errors`
+          : `Published ${changedCount} keys (cloud ${cloudCount})`;
 
         node.status({
           fill: result.diagnostics.errorCount > 0 ? "yellow" : "green",

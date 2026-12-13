@@ -25,6 +25,8 @@ export interface ResolvedPollerConfig {
   pollingConfig: PollingConfig;
   mappings: BoardMappings;
   thresholds: Record<string, number>;
+  /** Raw idle publish gate config (global `modbus_idle_publish`); parsed by services/idle-publish-gate. */
+  idlePublish?: unknown;
   scaleConfigs: ScaleConfig[];
 }
 
