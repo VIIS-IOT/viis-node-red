@@ -141,6 +141,9 @@ function resolvePollerConfig(nodeConfig, globalContext) {
         mappings: (_b = primary === null || primary === void 0 ? void 0 : primary.mappings) !== null && _b !== void 0 ? _b : { coils: {}, input: {}, holding: {} },
         thresholds: readConfigObject(globalContext, ["modbusPublishThresholds", "modbus_publish_thresholds", "modbusThresholds"], {}),
         scaleConfigs: readScaleConfigs(nodeConfig, globalContext),
+        // env-loader flattens unknown device1.json sections: {"modbusIdlePublish": {"MODBUS_IDLE_PUBLISH": {...}}}
+        // ends up as global `modbus_idle_publish`.
+        idlePublish: readConfigObject(globalContext, ["modbusIdlePublish", "modbus_idle_publish", "MODBUS_IDLE_PUBLISH"], undefined),
         boards,
     };
 }
