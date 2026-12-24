@@ -54,6 +54,8 @@ module.exports = function (RED: NodeAPI) {
         let configCheckInterval: NodeJS.Timeout | null = null;
         let currentBoardId: string | undefined = config.boardId;
         let isMultiBoardMode: boolean = false;
+        let subscriptionRetryInterval: NodeJS.Timeout | null = null;
+        let closed = false;
 
         // Helper function to read fresh Modbus config from global context
         const readModbusConfig = () => {
@@ -213,11 +215,12 @@ module.exports = function (RED: NodeAPI) {
 
                     // Wait a moment for Modbus connection to establish
                     await new Promise(resolve => setTimeout(resolve, 1000)); // Wait 1 second for connection
-                    if (!modbusClient.isConnectedCheck()) {
-                        throw new Error("Modbus client failed to connect - check device connection and configuration");
+                    if (modbusClient.isConnectedCheck()) {
+                        logger.log("Modbus client initialized successfully");
+                    } else {
+                        // The shared client reconnects on its own. Giving up here would leave app control dead until a restart.
+                        logger.warn("Modbus is not connected yet, continuing while the client reconnects");
                     }
-
-                    logger.log("Modbus client initialized successfully");
                 } catch (error) {
                     const errorMsg = `Modbus initialization failed: ${(error as Error).message}`;
                     logger.error(errorMsg);
@@ -271,6 +274,13 @@ module.exports = function (RED: NodeAPI) {
                 }
 
                 // Set up MQTT subscription with auto-recovery
+                const stopSubscriptionRetry = () => {
+                    if (subscriptionRetryInterval) {
+                        clearInterval(subscriptionRetryInterval);
+                        subscriptionRetryInterval = null;
+                    }
+                };
+
                 const setupSubscription = async (isRetry = false): Promise<boolean> => {
                     try {
                         // Verify MQTT client is still valid
@@ -296,6 +306,7 @@ module.exports = function (RED: NodeAPI) {
                         const maxRetries = 5;
 
                         while (retryCount < maxRetries) {
+                            if (closed) return false;
                             try {
                                 await mqttClient.subscribe(subscribeTopic);
                                 logger.log(`Successfully subscribed to ${subscribeTopic}`);
@@ -312,75 +323,21 @@ module.exports = function (RED: NodeAPI) {
 
                         throw new Error(`Failed to subscribe to ${subscribeTopic} after ${maxRetries} retries`);
                     } catch (error) {
-                        if (!isRetry) {
+                        if (!isRetry && !closed) {
                             // Schedule periodic retry every 30 seconds if initial subscription fails
                             logger.error(`Initial subscription failed, will retry every 30s: ${(error as Error).message}`);
-                            const subscriptionRetryInterval = setInterval(async () => {
+                            subscriptionRetryInterval = setInterval(async () => {
                                 logger.log(`Retrying MQTT subscription to ${subscribeTopic}...`);
                                 const success = await setupSubscription(true).catch(() => false);
                                 if (success) {
-                                    clearInterval(subscriptionRetryInterval);
+                                    stopSubscriptionRetry();
                                     logger.log(`Subscription recovery successful`);
                                 }
                             }, 30000); // Retry every 30 seconds
-
-                            // Store interval for cleanup
-                            node.context().set('subscriptionRetryInterval', subscriptionRetryInterval);
                         }
                         throw error;
                     }
                 };
-
-                try {
-                    await setupSubscription();
-                } catch (error) {
-                    const errorMsg = `Failed to subscribe: ${(error as Error).message}`;
-                    logger.error(errorMsg);
-                    node.status({ fill: "red", shape: "ring", text: ERROR_MESSAGES.SUBSCRIPTION_FAILED });
-
-                    // Attempt to reconnect and resubscribe after a delay
-                    setTimeout(async () => {
-                        try {
-                            // Helper to cancel the 30s interval-based retry if we succeed here first
-                            const cancelIntervalRetry = () => {
-                                const retryInterval = node.context().get('subscriptionRetryInterval') as NodeJS.Timeout | undefined;
-                                if (retryInterval) {
-                                    clearInterval(retryInterval);
-                                    node.context().set('subscriptionRetryInterval', null);
-                                }
-                            };
-
-                            if (mqttClient.isConnected()) {
-                                await mqttClient.subscribe(subscribeTopic);
-                                logger.log(`Resubscribed to topic after connection recovery: ${subscribeTopic}`);
-                                node.status({ fill: "green", shape: "dot", text: "Subscription recovered" });
-                                // Prevent the 30s interval from attempting a second subscription
-                                cancelIntervalRetry();
-                            } else {
-                                logger.warn("MQTT still disconnected, will retry on connection event");
-                                mqttClient.once("mqtt-status", async ({ status }: any) => {
-                                    if (status === "connected") {
-                                        await mqttClient.subscribe(subscribeTopic);
-                                        node.status({ fill: "green", shape: "dot", text: "Subscription recovered" });
-                                        // Prevent the 30s interval from attempting a second subscription
-                                        cancelIntervalRetry();
-                                    } else if (status === 'disconnected') {
-                                        node.status({ fill: "yellow", shape: "ring", text: "Disconnected - recovering" });
-                                        // Trigger immediate recovery attempt
-                                        if (mqttClient && typeof mqttClient.resetCircuitBreaker === 'function') {
-                                            setTimeout(() => {
-                                                mqttClient.resetCircuitBreaker();
-                                            }, 1000); // 1 second delay to avoid rapid resets
-                                        }
-                                    }
-                                });
-                            }
-                        } catch (retryError) {
-                            logger.error(`Resubscription attempt failed: ${(retryError as Error).message}`);
-                        }
-                    }, 3000);
-                    return;
-                }
 
                 // Set up MQTT message handler
                 mqttClient.on("mqtt-message", ({ message }: { message: MqttMessage }) => {
@@ -474,10 +431,6 @@ module.exports = function (RED: NodeAPI) {
                     }
                 }, 30000); // Check every 30 seconds
 
-                // Node initialization completed successfully
-                logger.log(`Initialized: ${config.mqttBroker} | topic=${subscribeTopic}`);
-                node.status({ fill: "green", shape: "dot", text: "Ready" });
-
                 // Handle input messages for dynamic configuration updates and RPC commands
                 node.on('input', async (msg: any) => {
                     logger.log('Input message received');
@@ -551,6 +504,7 @@ module.exports = function (RED: NodeAPI) {
 
                 // Cleanup when node is removed
                 node.on('close', async (done: () => void) => {
+                    closed = true;
                     try {
                         // Stop config check interval
                         if (configCheckInterval) {
@@ -560,9 +514,8 @@ module.exports = function (RED: NodeAPI) {
                         }
 
                         // Stop subscription retry interval if exists
-                        const subscriptionRetryInterval = node.context().get('subscriptionRetryInterval') as NodeJS.Timeout | undefined;
                         if (subscriptionRetryInterval) {
-                            clearInterval(subscriptionRetryInterval);
+                            stopSubscriptionRetry();
                             logger.log("[CLEANUP] Subscription retry interval stopped");
                         }
 
@@ -594,6 +547,55 @@ module.exports = function (RED: NodeAPI) {
                         done();
                     }
                 });
+
+                // Subscribe last: when the internet is down at boot this fails and only the retry below succeeds,
+                // so every handler above must already be attached or commands would arrive and be ignored.
+                try {
+                    if (await setupSubscription()) {
+                        logger.log(`Initialized: ${config.mqttBroker} | topic=${subscribeTopic}`);
+                        node.status({ fill: "green", shape: "dot", text: "Ready" });
+                    }
+                } catch (error) {
+                    if (closed) return;
+                    const errorMsg = `Failed to subscribe: ${(error as Error).message}`;
+                    logger.error(errorMsg);
+                    node.status({ fill: "red", shape: "ring", text: ERROR_MESSAGES.SUBSCRIPTION_FAILED });
+
+                    // Attempt to reconnect and resubscribe after a delay
+                    setTimeout(async () => {
+                        if (closed) return;
+                        try {
+                            if (mqttClient.isConnected()) {
+                                await mqttClient.subscribe(subscribeTopic);
+                                logger.log(`Resubscribed to topic after connection recovery: ${subscribeTopic}`);
+                                node.status({ fill: "green", shape: "dot", text: "Subscription recovered" });
+                                // Prevent the 30s interval from attempting a second subscription
+                                stopSubscriptionRetry();
+                            } else {
+                                logger.warn("MQTT still disconnected, will retry on connection event");
+                                mqttClient.once("mqtt-status", async ({ status }: any) => {
+                                    if (closed) return;
+                                    if (status === "connected") {
+                                        await mqttClient.subscribe(subscribeTopic);
+                                        node.status({ fill: "green", shape: "dot", text: "Subscription recovered" });
+                                        // Prevent the 30s interval from attempting a second subscription
+                                        stopSubscriptionRetry();
+                                    } else if (status === 'disconnected') {
+                                        node.status({ fill: "yellow", shape: "ring", text: "Disconnected - recovering" });
+                                        // Trigger immediate recovery attempt
+                                        if (mqttClient && typeof mqttClient.resetCircuitBreaker === 'function') {
+                                            setTimeout(() => {
+                                                mqttClient.resetCircuitBreaker();
+                                            }, 1000); // 1 second delay to avoid rapid resets
+                                        }
+                                    }
+                                });
+                            }
+                        } catch (retryError) {
+                            logger.error(`Resubscription attempt failed: ${(retryError as Error).message}`);
+                        }
+                    }, 3000);
+                }
 
             } catch (error) {
                 logger.error(`Node initialization failed: ${(error as Error).message}`);
