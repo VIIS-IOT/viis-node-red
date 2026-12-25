@@ -28,6 +28,7 @@ import { ProtectionGateService } from "../../viis-device-protection/services/pro
 import {
     FertigationWriteOp,
     isFertigationBatch,
+    isVanStartBatch,
     planFertigationStartWrites,
     WATER_HAMMER_DELAY_MS,
 } from "../../shared/fertigation-start-sequence";
@@ -596,8 +597,12 @@ export class RpcHandler implements IRpcHandler {
         const holdings = this.modbusService.getModbusHoldingRegisters() || {};
         const coils = this.modbusService.getModbusCoils() || {};
         const commandKeys = commands.map((cmd: any) => String(cmd?.key || ""));
-        const sortedCommands = isFertigationBatch(commandKeys)
+        const isVanStart = !isFertigationBatch(commandKeys) && isVanStartBatch(commands, coils);
+        const usesStartSequence = isVanStart || isFertigationBatch(commandKeys);
+        const sortedCommands = usesStartSequence
             ? this.buildFertigationBatchCommands(commands, holdings, coils)
+                // VAN_n boards have no valve_program register: write only what was asked for.
+                .filter((cmd) => !isVanStart || cmd.kind === "delay" || commandKeys.includes(String(cmd.key)))
             : [...commands].sort((a, b) => {
                 const aOrder = typeof a?.order === "number" ? a.order : Number.MAX_SAFE_INTEGER;
                 const bOrder = typeof b?.order === "number" ? b.order : Number.MAX_SAFE_INTEGER;
@@ -714,7 +719,7 @@ export class RpcHandler implements IRpcHandler {
                 if (next?.kind === "delay") {
                     continue;
                 }
-                const delayMs = isFertigationBatch(commandKeys)
+                const delayMs = usesStartSequence
                     ? FERTIGATION_KEY_DELAY_MS
                     : Number(options.modbus_delay_ms);
                 if (delayMs > 0) {

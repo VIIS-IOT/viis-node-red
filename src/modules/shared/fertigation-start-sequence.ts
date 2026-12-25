@@ -34,9 +34,23 @@ export interface FertigationStartInput {
 
 const UNUSED_HOLDING_KEY = /(?:^|_)(time_valve_|set_flow)/i;
 const FERTIGATION_PUMP_KEY = /(?:^|_)(main_pump|input_pump)$/i;
+const VAN_VALVE_KEY = /(?:^|_)van_\d+$/i;
 
 export function isFertigationBatch(keys: string[]): boolean {
     return keys.some((key) => isNumberedValveKey(key) || isSystemPowerKey(key) || FERTIGATION_PUMP_KEY.test(key));
+}
+
+/**
+ * Program start on a board whose valve coils are named `VAN_n`. Only a batch that switches every
+ * coil ON counts: the start plan drops OFF values, so a batch with any OFF keeps the generic order.
+ */
+export function isVanStartBatch(
+    commands: Array<{ key?: string; value?: unknown }>,
+    coils: Record<string, number>,
+): boolean {
+    const coilCommands = commands.filter((cmd) => Object.prototype.hasOwnProperty.call(coils, String(cmd?.key || '')));
+    return coilCommands.some((cmd) => VAN_VALVE_KEY.test(String(cmd.key)))
+        && coilCommands.every((cmd) => isValveOn(cmd.value));
 }
 
 export function planFertigationStartWrites(

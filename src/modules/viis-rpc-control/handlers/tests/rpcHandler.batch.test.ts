@@ -176,3 +176,49 @@ test('prefixed fertigation batch uses mapped valve_program_index and node water-
     expect(writes.findIndex((w) => 'fertigation_control_power_1' in w))
         .toBeLessThan(writes.findIndex((w) => 'fertigation_control_power' in w));
 });
+
+// MLTECH_IRRI-0001: valve coils are named VAN_1..VAN_7 and the app sends PUMP first.
+async function runOnVanBoard(commands: Array<{ key: string; value: unknown }>): Promise<string[]> {
+    const handler = createHandler();
+    (handler as any).modbusService = {
+        getModbusHoldingRegisters: () => ({ RUN_TIME: 0, LEFT_TIME: 1 }),
+        getModbusCoils: () => ({ PUMP: 0, VAN_1: 1, VAN_2: 2, VAN_3: 3, VAN_4: 4, VAN_5: 5, VAN_6: 6, VAN_7: 7 }),
+    };
+    const steps: string[] = [];
+    jest.spyOn(handler as any, 'handleSetStateRequest').mockImplementation(async (params: any) => {
+        steps.push(...Object.entries(params).map(([key, value]) => `${key}=${value}`));
+    });
+    (handler as any).sleep = async (ms: number) => {
+        if (ms >= 7000) steps.push(`wait ${ms}`);
+    };
+    await handler.handleRpcRequest({
+        method: 'set_state_batch',
+        params: {
+            commands: commands.map((cmd, order) => ({ ...cmd, order })),
+            options: { sequential: true, modbus_delay_ms: 500, timeout_per_cmd: 5000 },
+        },
+    });
+    return steps;
+}
+
+test('program run from the app opens VAN_n valves, waits, then starts the pump', async () => {
+    expect(await runOnVanBoard([
+        { key: 'PUMP', value: true },
+        { key: 'VAN_1', value: true },
+        { key: 'VAN_2', value: true },
+        { key: 'VAN_3', value: true },
+        { key: 'RUN_TIME', value: 360 },
+        { key: 'iri_time', value: 360 },
+    ])).toEqual([
+        'RUN_TIME=360', 'VAN_1=true', 'VAN_2=true', 'VAN_3=true', 'wait 7000', 'PUMP=true', 'iri_time=360',
+    ]);
+});
+
+test('a VAN_n batch with OFF values still writes every value and stops the pump before closing valves', async () => {
+    expect(await runOnVanBoard([
+        { key: 'PUMP', value: false },
+        { key: 'VAN_1', value: false },
+        { key: 'VAN_3', value: false },
+        { key: 'RUN_TIME', value: 0 },
+    ])).toEqual(['PUMP=false', 'VAN_1=false', 'VAN_3=false', 'RUN_TIME=0']);
+});
