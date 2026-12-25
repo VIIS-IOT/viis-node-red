@@ -46,3 +46,12 @@ test('implied finish pumps skip keys already in the command list', () => {
     );
     expect(implied.map(c => c.key)).toEqual(['input_pump']);
 });
+
+it('treats VAN_n as valve coils, and no other key that merely contains "van"', () => {
+    const { pumpCoils, valveCoils, otherCoils } = classifyCoils(
+        ['PUMP', 'VAN_1', 'VAN_7', 'van_xa', 'COIL_OUTPUT_VAN_CHIA1', 'time_van_1x', 'caravan_1'].map((key) => ({ key }))
+    );
+    expect(pumpCoils.map((c) => c.key)).toEqual(['PUMP']);
+    expect(valveCoils.map((c) => c.key)).toEqual(['VAN_1', 'VAN_7']);
+    expect(otherCoils.map((c) => c.key)).toEqual(['van_xa', 'COIL_OUTPUT_VAN_CHIA1', 'time_van_1x', 'caravan_1']);
+});

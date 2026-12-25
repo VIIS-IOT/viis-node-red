@@ -443,8 +443,12 @@ class RpcHandler {
         const holdings = this.modbusService.getModbusHoldingRegisters() || {};
         const coils = this.modbusService.getModbusCoils() || {};
         const commandKeys = commands.map((cmd) => String((cmd === null || cmd === void 0 ? void 0 : cmd.key) || ""));
-        const sortedCommands = (0, fertigation_start_sequence_1.isFertigationBatch)(commandKeys)
+        const isVanStart = !(0, fertigation_start_sequence_1.isFertigationBatch)(commandKeys) && (0, fertigation_start_sequence_1.isVanStartBatch)(commands, coils);
+        const usesStartSequence = isVanStart || (0, fertigation_start_sequence_1.isFertigationBatch)(commandKeys);
+        const sortedCommands = usesStartSequence
             ? this.buildFertigationBatchCommands(commands, holdings, coils)
+                // VAN_n boards have no valve_program register: write only what was asked for.
+                .filter((cmd) => !isVanStart || cmd.kind === "delay" || commandKeys.includes(String(cmd.key)))
             : [...commands].sort((a, b) => {
                 const aOrder = typeof (a === null || a === void 0 ? void 0 : a.order) === "number" ? a.order : Number.MAX_SAFE_INTEGER;
                 const bOrder = typeof (b === null || b === void 0 ? void 0 : b.order) === "number" ? b.order : Number.MAX_SAFE_INTEGER;
@@ -528,7 +532,7 @@ class RpcHandler {
                 if ((next === null || next === void 0 ? void 0 : next.kind) === "delay") {
                     continue;
                 }
-                const delayMs = (0, fertigation_start_sequence_1.isFertigationBatch)(commandKeys)
+                const delayMs = usesStartSequence
                     ? constants_1.FERTIGATION_KEY_DELAY_MS
                     : Number(options.modbus_delay_ms);
                 if (delayMs > 0) {

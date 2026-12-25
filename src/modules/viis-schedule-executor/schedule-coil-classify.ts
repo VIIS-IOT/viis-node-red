@@ -6,8 +6,10 @@ export const isChannelPowerKey = (key: string): boolean => /power/i.test(key) &&
 export const isPumpKey = (key: string): boolean => /pump/i.test(key);
 /** Numbered valve coil: `valve_0` or `fertigation_control_valve_0`, not `time_valve_0`. */
 export const isNumberedValveKey = (key: string): boolean => /(?<!time_)valve_\d+$/i.test(key);
+/** Vietnamese-named valve coil: `VAN_1`..`VAN_n`. */
 export const isValveKey = (key: string): boolean =>
     isNumberedValveKey(key)
+    || /(?:^|_)van_\d+$/i.test(key)
     || (/valve_/i.test(key) && !/(?:^|_)time_valve_/i.test(key) && !/(?:^|_)valve_program/i.test(key));
 
 export function classifyCoils<T extends { key: string }>(commands: T[]) {
