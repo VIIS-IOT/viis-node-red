@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.WATER_HAMMER_DELAY_MS = void 0;
 exports.resolveWaterHammerDelayMs = resolveWaterHammerDelayMs;
 exports.isFertigationBatch = isFertigationBatch;
+exports.isVanStartBatch = isVanStartBatch;
 exports.planFertigationStartWrites = planFertigationStartWrites;
 const schedule_coil_classify_1 = require("../viis-schedule-executor/schedule-coil-classify");
 const schedule_valve_program_1 = require("../viis-schedule-executor/schedule-valve-program");
@@ -19,8 +20,18 @@ function resolveWaterHammerDelayMs(seconds) {
 }
 const UNUSED_HOLDING_KEY = /(?:^|_)(time_valve_|set_flow)/i;
 const FERTIGATION_PUMP_KEY = /(?:^|_)(main_pump|input_pump)$/i;
+const VAN_VALVE_KEY = /(?:^|_)van_\d+$/i;
 function isFertigationBatch(keys) {
     return keys.some((key) => (0, schedule_coil_classify_1.isNumberedValveKey)(key) || (0, schedule_coil_classify_1.isSystemPowerKey)(key) || FERTIGATION_PUMP_KEY.test(key));
+}
+/**
+ * Program start on a board whose valve coils are named `VAN_n`. Only a batch that switches every
+ * coil ON counts: the start plan drops OFF values, so a batch with any OFF keeps the generic order.
+ */
+function isVanStartBatch(commands, coils) {
+    const coilCommands = commands.filter((cmd) => Object.prototype.hasOwnProperty.call(coils, String((cmd === null || cmd === void 0 ? void 0 : cmd.key) || '')));
+    return coilCommands.some((cmd) => VAN_VALVE_KEY.test(String(cmd.key)))
+        && coilCommands.every((cmd) => (0, schedule_valve_program_1.isValveOn)(cmd.value));
 }
 function planFertigationStartWrites(input, options = {}) {
     const provided = {};

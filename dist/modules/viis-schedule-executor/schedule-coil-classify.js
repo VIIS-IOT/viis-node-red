@@ -13,7 +13,9 @@ exports.isPumpKey = isPumpKey;
 /** Numbered valve coil: `valve_0` or `fertigation_control_valve_0`, not `time_valve_0`. */
 const isNumberedValveKey = (key) => /(?<!time_)valve_\d+$/i.test(key);
 exports.isNumberedValveKey = isNumberedValveKey;
+/** Vietnamese-named valve coil: `VAN_1`..`VAN_n`. */
 const isValveKey = (key) => (0, exports.isNumberedValveKey)(key)
+    || /(?:^|_)van_\d+$/i.test(key)
     || (/valve_/i.test(key) && !/(?:^|_)time_valve_/i.test(key) && !/(?:^|_)valve_program/i.test(key));
 exports.isValveKey = isValveKey;
 function classifyCoils(commands) {
