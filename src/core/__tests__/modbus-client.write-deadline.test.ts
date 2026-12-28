@@ -14,6 +14,7 @@ function makeClient(writeCoil: jest.Mock) {
     requestQueue: Promise.resolve(),
     queueLength: 0,
     lastSuccessfulIoByUnit: new Map(),
+    unansweredByUnit: new Map(),
     emit: jest.fn(),
     ensureConnected: jest.fn().mockResolvedValue(undefined),
     handleError: jest.fn(),

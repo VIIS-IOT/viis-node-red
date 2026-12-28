@@ -4,6 +4,7 @@ import { EventEmitter } from "events";
 import { createHash } from "crypto";
 import { DiagnosticLogger } from "./observability/diagnostic-logger";
 import { OperationContext } from "./observability/types";
+import { classifyLinkError } from "./modbus-link-error";
 
 // Connection state machine for managing connection lifecycle
 export enum ConnectionState {
@@ -46,6 +47,12 @@ export interface ModbusData {
  */
 export const CIRCUIT_BREAKER_RECOVERY_MS = 60000;
 
+/**
+ * After a request failed to open the serial port, queued requests fail at once for this long instead of each
+ * holding the queue for its own 3 s reopen attempt (ten polls made one write wait ~30 s, three tries ~92 s).
+ */
+export const SERIAL_REOPEN_COOLDOWN_MS = 1000;
+
 export function isRetryableModbusWriteError(message: string): boolean {
   const text = message.toLowerCase();
   return text.includes("timeout") || text.includes("timed out");
@@ -66,6 +73,8 @@ export class ModbusClientCore extends EventEmitter {
     private requestQueue: Promise<any> = Promise.resolve();
     private queueLength: number = 0;
     private lastSuccessfulIoByUnit = new Map<number, number>();
+    // Per unit: distinct requests that got no answer since the board last answered anything
+    private unansweredByUnit = new Map<number, Set<string>>();
     private isShuttingDown: boolean = false; // Flag to prevent new operations during shutdown
 
     // Circuit breaker pattern for recovery management
@@ -86,6 +95,10 @@ export class ModbusClientCore extends EventEmitter {
     private readonly MAX_CONSECUTIVE_ERRORS = 5; // Trigger recovery after 5 consecutive errors
     private isRecovering: boolean = false; // Prevent concurrent recovery attempts
     private recoveryLockPromise: Promise<void> | null = null; // Atomic lock for recovery
+    private recoveryRetryTimer?: NodeJS.Timeout; // The one pending recovery retry; more would reset the port in turns
+
+    // Last failed attempt to open the serial port (RTU only)
+    private serialOpenFailure?: { at: number; message: string };
 
     // Concurrency guard for initializeClient() - prevents race conditions
     private isInitializing: boolean = false;
@@ -197,6 +210,7 @@ export class ModbusClientCore extends EventEmitter {
                 try {
                     const result = await operation();
                     this.lastSuccessfulIoByUnit.set(actualUnitId, Date.now());
+                    this.unansweredByUnit.delete(actualUnitId);
                     this.diagnostic.emit(context ? "info" : "debug", details.kind === "write" ? "modbus.write_acknowledged" : "modbus.read_succeeded", {
                         ...context,
                         transportId: this.getTransportId(),
@@ -209,6 +223,9 @@ export class ModbusClientCore extends EventEmitter {
                     });
                     return result;
                 } catch (error) {
+                    this.trackUnanswered(actualUnitId, `${details.functionCode}:${details.address}`, (error as Error).message);
+                    // The failed opening itself was logged; a line per skipped poll would fill the container log in hours
+                    if (details.kind === "read" && (error as Error).message.startsWith("[SERIAL-PORT-DOWN]")) throw error;
                     this.diagnostic.emit("error", details.kind === "write" ? "modbus.write_failed" : "modbus.read_failed", {
                         ...context,
                         transportId: this.getTransportId(),
@@ -257,6 +274,14 @@ export class ModbusClientCore extends EventEmitter {
         this.requestQueue = result.catch(() => { }); // Catch to prevent queue blocking on errors
 
         return result;
+    }
+
+    private trackUnanswered(unitId: number, request: string, message: string): void {
+        const kind = classifyLinkError(message);
+        if (kind === "other") this.unansweredByUnit.delete(unitId);
+        if (kind !== "no_answer") return;
+        const unanswered = this.unansweredByUnit.get(unitId) ?? new Set<string>();
+        this.unansweredByUnit.set(unitId, unanswered.add(request));
     }
 
     /**
@@ -509,7 +534,7 @@ export class ModbusClientCore extends EventEmitter {
 
             // Trigger auto-recovery if threshold reached
             // Use atomic lock to prevent race conditions
-            if (this.consecutiveErrors >= this.MAX_CONSECUTIVE_ERRORS && !this.recoveryLockPromise) {
+            if (this.consecutiveErrors >= this.MAX_CONSECUTIVE_ERRORS && !this.recoveryLockPromise && !this.recoveryRetryTimer) {
                 this.node.warn(`[USB-RECOVERY] Threshold reached! Attempting automatic port recovery...`);
                 this.recoveryLockPromise = this.attemptPortRecovery()
                     .catch(recoveryError => {
@@ -664,9 +689,17 @@ export class ModbusClientCore extends EventEmitter {
 
             // Schedule another recovery attempt after delay
             this.node.warn("[USB-RECOVERY] Will retry in 10 seconds...");
-            setTimeout(() => {
+            this.recoveryRetryTimer = setTimeout(() => {
+                this.recoveryRetryTimer = undefined;
                 this.isRecovering = false;
                 this.recoveryLockPromise = null; // Release lock
+                if (this.isShuttingDown) return;
+                // A request already reopened the port: resetting the USB driver now would drop a healthy adapter
+                if (this.isConnected && this.client.isOpen) {
+                    this.consecutiveErrors = 0;
+                    this.node.warn("[USB-RECOVERY] Port is open again, no further reset needed");
+                    return;
+                }
                 this.attemptPortRecovery().catch(err => {
                     this.node.error(`[USB-RECOVERY] Retry also failed: ${err.message}`);
                 });
@@ -1230,6 +1263,11 @@ export class ModbusClientCore extends EventEmitter {
             return; // Already connected
         }
 
+        const failure = this.serialOpenFailure;
+        if (failure && Date.now() - failure.at < SERIAL_REOPEN_COOLDOWN_MS) {
+            throw new Error(`[SERIAL-PORT-DOWN] ${failure.message}`);
+        }
+
         this.node.log(`[MODBUS] Connection lost (isConnected=${this.isConnected}, isOpen=${this.client.isOpen}), attempting to reconnect...`);
 
         // Timeout tổng cho toàn bộ quá trình reconnect
@@ -1265,6 +1303,9 @@ export class ModbusClientCore extends EventEmitter {
                 this.node.warn(`[MODBUS] Reconnection attempt ${retryCount}/${maxRetries} failed: ${err.message}`);
 
                 if (retryCount >= maxRetries) {
+                    if (this.config.type === "RTU") {
+                        this.serialOpenFailure = { at: Date.now(), message: err.message };
+                    }
                     throw new Error(`[MODBUS] Failed to reconnect after ${maxRetries} attempts: ${err.message}`);
                 }
 
@@ -1606,6 +1647,12 @@ export class ModbusClientCore extends EventEmitter {
             this.node.log("[MODBUS-CLEANUP] Connection check timer cleared");
         }
 
+        if (this.recoveryRetryTimer) {
+            clearTimeout(this.recoveryRetryTimer);
+            this.recoveryRetryTimer = undefined;
+            this.node.log("[MODBUS-CLEANUP] USB recovery timer cleared");
+        }
+
         // 🆕 Clear circuit breaker timer
         if (this.circuitBreakerTimer) {
             clearTimeout(this.circuitBreakerTimer);
@@ -1657,6 +1704,7 @@ export class ModbusClientCore extends EventEmitter {
         connectionState: ConnectionState;
         queueCount: number;
         lastSuccessfulIoAt?: string;
+        unansweredAddresses: number;
     } {
         const lastIo = this.lastSuccessfulIoByUnit.get(unitId);
         return {
@@ -1665,6 +1713,7 @@ export class ModbusClientCore extends EventEmitter {
             connected: this.isConnected,
             connectionState: this.connectionState,
             queueCount: this.queueLength,
+            unansweredAddresses: this.unansweredByUnit.get(unitId)?.size ?? 0,
             ...(lastIo ? { lastSuccessfulIoAt: new Date(lastIo).toISOString() } : {}),
         };
     }

@@ -7,6 +7,8 @@ const viis_schedule_executor_service_1 = require("./viis-schedule-executor-servi
 const client_registry_1 = __importDefault(require("../../core/client-registry"));
 const global_context_helper_1 = require("../../ultils/global-context-helper");
 const schedule_execution_types_1 = require("./schedule-execution-types");
+const schedule_link_1 = require("./schedule-link");
+const schedule_link_loss_1 = require("./schedule-link-loss");
 const schedule_side_effects_1 = require("./schedule-side-effects");
 const schedule_tick_guard_1 = require("./schedule-tick-guard");
 const resilience_utils_1 = require("./resilience-utils");
@@ -180,6 +182,7 @@ module.exports = function (RED) {
             node.error(`Failed to initialize ScheduleService: ${error.message}`);
             return;
         }
+        const linkLoss = new schedule_link_loss_1.ScheduleLinkLoss(scheduleService, globalContext);
         // Connect to ProtectionGateService if available
         const protectionGate = globalContext.get('protectionGateService');
         if (protectionGate) {
@@ -392,6 +395,9 @@ module.exports = function (RED) {
                             if (allResetCommands.length > 0) {
                                 const resetResult = await scheduleService.resetModbusCommands(modbusClient, allResetCommands, schedule, true, { runId: rpcRunId });
                                 rpcReport = resetResult.report;
+                                if (rpcReport.linkLost && activeCommands.length + holdingCommands.length + coilCommands.length > 0) {
+                                    linkLoss.finishFailed(schedule, allResetCommands);
+                                }
                                 scheduleService.clearActiveCommands(schedule.name);
                                 debugLog(`Cleared active commands for schedule ${schedule.name} via RPC`);
                             }
@@ -404,10 +410,15 @@ module.exports = function (RED) {
                             const resetCoilCommands = allResetCommands.filter(cmd => cmd.fc === 5).map(cmd => (Object.assign(Object.assign({}, cmd), { value: false })));
                             const resetHoldingCommands = allResetCommands.filter(cmd => cmd.fc === 6).map(cmd => (Object.assign(Object.assign({}, cmd), { value: 0 })));
                             if (statusChanged) {
-                                await sideEffect(`end notification ${schedule.name}`, () => scheduleService.sendNotificationToBackend(schedule, 'end', true));
+                                await sideEffect(`end notification ${schedule.name}`, () => rpcReport.linkLost
+                                    ? scheduleService.sendLinkLostNotification(schedule, 'end')
+                                    : scheduleService.sendNotificationToBackend(schedule, 'end', true));
                                 await sideEffect(`schedule log ${schedule.name}`, () => scheduleService.syncScheduleLog(schedule, true));
                                 try {
-                                    await sideEffect(`schedule telemetry ${schedule.name}`, () => scheduleService.publishScheduleTelemetry(thingsboardClient, emqxClient, schedule, 'end', { holdingCommands: resetHoldingCommands, coilCommands: resetCoilCommands }, resetConfigValues));
+                                    await sideEffect(`schedule telemetry ${schedule.name}`, () => scheduleService.publishScheduleTelemetry(thingsboardClient, emqxClient, schedule, 'end', {
+                                        holdingCommands: (0, schedule_execution_types_1.confirmedCommands)(rpcReport, resetHoldingCommands),
+                                        coilCommands: (0, schedule_execution_types_1.confirmedCommands)(rpcReport, resetCoilCommands),
+                                    }, resetConfigValues));
                                 }
                                 catch (telemetryError) {
                                     debugLog(`Failed to publish RPC disable telemetry: ${telemetryError.message}`);
@@ -574,6 +585,25 @@ module.exports = function (RED) {
                     let configChangedThisTick = false;
                     const endsFirst = (s) => (s.status === "running" && !dueById.get(s.name) ? 0 : 1);
                     schedules.sort((a, b) => endsFirst(a) - endsFirst(b));
+                    // OFF commands lost with the link go out before anything is started
+                    for (const off of await linkLoss.flushOwedOff(modbusClient, (name) => dueById.get(name) === true)) {
+                        node.warn(`🔌 LINK BACK: OFF of ${off.schedule.name} sent ${Math.round(off.lateMs / 1000)}s after the link was lost`);
+                        const confirmed = (0, schedule_execution_types_1.confirmedCommands)(off.report, off.commands);
+                        await sideEffect(`late OFF telemetry ${off.schedule.name}`, () => scheduleService.publishScheduleTelemetry(thingsboardClient, emqxClient, off.schedule, 'end', {
+                            holdingCommands: confirmed.filter(cmd => cmd.fc === 6).map(cmd => (Object.assign(Object.assign({}, cmd), { value: 0 }))),
+                            coilCommands: confirmed.filter(cmd => cmd.fc === 5).map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))),
+                        }));
+                    }
+                    // A start that could not reach the board: never shown as running, reported once per time window
+                    const reportLostStart = async (schedule, commands, mayBeOn, report) => {
+                        const firstInWindow = linkLoss.startFailed(schedule, commands, mayBeOn);
+                        clearStatusHistory(schedule.name);
+                        if (!firstInWindow)
+                            return;
+                        node.error(`🔌 START FAILED: ${schedule.name} | ${schedule.label} | link to the board is lost, retrying while the program is due`);
+                        await sideEffect(`link lost notification ${schedule.name}`, () => scheduleService.sendLinkLostNotification(schedule, 'start'));
+                        await sideEffect(`start audit ${schedule.name}`, () => scheduleService.publishAuditLog(thingsboardClient, emqxClient, schedule, 'start', { holdingCommands: commands.filter(cmd => cmd.fc === 6), coilCommands: commands.filter(cmd => cmd.fc === 5) }, false, schedule_link_1.LINK_LOST_REASON, { runId: report === null || report === void 0 ? void 0 : report.runId, steps: report === null || report === void 0 ? void 0 : report.steps }));
+                    };
                     for (const schedule of schedules) {
                         if ((0, schedule_tick_guard_1.isScheduleTransitionInFlight)(globalContext, schedule.name)) {
                             debugLog(`Skip ${schedule.name}: start/finish already in flight`);
@@ -594,6 +624,16 @@ module.exports = function (RED) {
                                 continue;
                             }
                             try {
+                                const permission = await linkLoss.mayStart(modbusClient, schedule);
+                                if (permission !== 'yes') {
+                                    if (permission === 'link_down') {
+                                        const planned = scheduleService.mapScheduleToModbus(schedule, { dryRun: true });
+                                        await reportLostStart(schedule, [...planned.holdingCommands, ...planned.coilCommands], isStaleRunningStatus);
+                                    }
+                                    if (isStaleRunningStatus)
+                                        await scheduleService.updateScheduleStatus(schedule, "finished");
+                                    continue;
+                                }
                                 const statusChanged = hasStatusChanged(schedule.name, "running");
                                 const holdingRegisters = scheduleService.getAllModbusHoldingRegisters();
                                 let actionObj = {};
@@ -618,9 +658,11 @@ module.exports = function (RED) {
                                 }));
                                 const startRunId = (0, uuid_1.v4)();
                                 let unusedResetSteps = [];
+                                let linkLostBeforeStart = false;
                                 if (resetKeys.length > 0) {
                                     const unusedReset = await scheduleService.resetModbusCommands(modbusClient, resetKeys, schedule, false, { runId: startRunId, unusedHoldingReset: true });
                                     unusedResetSteps = unusedReset.report.steps;
+                                    linkLostBeforeStart = unusedReset.report.linkLost === true;
                                 }
                                 const { holdingCommands, coilCommands, configParameters } = scheduleService.mapScheduleToModbus(schedule);
                                 if (configParameters && configParameters.length > 0)
@@ -642,13 +684,21 @@ module.exports = function (RED) {
                                 }
                                 if (await scheduleService.canExecuteCommands(schedule.name, holdingCommands, coilCommands)) {
                                     await scheduleService.updateScheduleStatus(schedule, "running");
-                                    const startReport = await scheduleService.executeModbusCommands(modbusClient, { holdingCommands, coilCommands }, schedule, { runId: startRunId });
+                                    const startReport = await scheduleService.executeModbusCommands(modbusClient, { holdingCommands, coilCommands }, schedule, { runId: startRunId, linkLost: linkLostBeforeStart });
                                     if (publishedConfigParams.length > 0) {
                                         startReport.steps = [(0, schedule_side_effects_1.configParamsToStep)(publishedConfigParams), ...startReport.steps];
                                     }
                                     if (unusedResetSteps.length > 0) {
                                         startReport.steps = [...unusedResetSteps, ...startReport.steps];
                                     }
+                                    if (startReport.linkLost) {
+                                        const clearedConfig = scheduleService.clearScheduleConfigValues(schedule.name);
+                                        await scheduleService.updateScheduleStatus(schedule, "finished");
+                                        await reportLostStart(schedule, [...holdingCommands, ...coilCommands], isStaleRunningStatus || (0, schedule_link_loss_1.mayHaveSwitchedOn)(startReport), startReport);
+                                        await sideEffect(`config reset ${schedule.name}`, () => scheduleService.publishScheduleTelemetry(thingsboardClient, emqxClient, schedule, 'end', { holdingCommands: [], coilCommands: [] }, clearedConfig));
+                                        continue;
+                                    }
+                                    linkLoss.started(schedule.name);
                                     scheduleService.applyStartCommandStore(schedule.name, [...holdingCommands, ...coilCommands]);
                                     if (statusChanged) {
                                         await sideEffect(`start notification ${schedule.name}`, () => scheduleService.sendNotificationToBackend(schedule, 'start', true));
@@ -658,7 +708,10 @@ module.exports = function (RED) {
                                             for (const cp of configParameters) {
                                                 configValuesForTelemetry[cp.key] = cp.value;
                                             }
-                                            await sideEffect(`schedule telemetry ${schedule.name}`, () => scheduleService.publishScheduleTelemetry(thingsboardClient, emqxClient, schedule, 'start', { holdingCommands, coilCommands }, configValuesForTelemetry));
+                                            await sideEffect(`schedule telemetry ${schedule.name}`, () => scheduleService.publishScheduleTelemetry(thingsboardClient, emqxClient, schedule, 'start', {
+                                                holdingCommands: (0, schedule_execution_types_1.confirmedCommands)(startReport, holdingCommands),
+                                                coilCommands: (0, schedule_execution_types_1.confirmedCommands)(startReport, coilCommands),
+                                            }, configValuesForTelemetry));
                                         }
                                         catch (telemetryError) {
                                             debugLog(`Failed to publish schedule start telemetry: ${telemetryError.message}`);
@@ -727,6 +780,10 @@ module.exports = function (RED) {
                                     const resetResult = await scheduleService.resetModbusCommands(modbusClient, allResetCommands, schedule, true, { runId: finishRunId });
                                     finishReport = resetResult.report;
                                 }
+                                if (finishReport.linkLost && activeCommands.length > 0) {
+                                    node.error(`🔌 OFF NOT SENT: ${schedule.name} | ${schedule.label} | link to the board is lost, repeating when it is back`);
+                                    linkLoss.finishFailed(schedule, allResetCommands);
+                                }
                                 scheduleService.clearActiveCommands(schedule.name);
                                 const statusChanged = hasStatusChanged(schedule.name, "finished");
                                 const resetConfigValues = scheduleService.clearScheduleConfigValues(schedule.name);
@@ -737,10 +794,15 @@ module.exports = function (RED) {
                                 const resetCoilCommands = allResetCommands.filter(cmd => cmd.fc === 5).map(cmd => (Object.assign(Object.assign({}, cmd), { value: false })));
                                 const resetHoldingCommands = allResetCommands.filter(cmd => cmd.fc === 6).map(cmd => (Object.assign(Object.assign({}, cmd), { value: 0 })));
                                 if (statusChanged) {
-                                    await sideEffect(`end notification ${schedule.name}`, () => scheduleService.sendNotificationToBackend(schedule, 'end', true));
+                                    await sideEffect(`end notification ${schedule.name}`, () => finishReport.linkLost
+                                        ? scheduleService.sendLinkLostNotification(schedule, 'end')
+                                        : scheduleService.sendNotificationToBackend(schedule, 'end', true));
                                     await sideEffect(`schedule log ${schedule.name}`, () => scheduleService.syncScheduleLog(schedule, true));
                                     try {
-                                        await sideEffect(`schedule telemetry ${schedule.name}`, () => scheduleService.publishScheduleTelemetry(thingsboardClient, emqxClient, schedule, 'end', { holdingCommands: resetHoldingCommands, coilCommands: resetCoilCommands }, resetConfigValues));
+                                        await sideEffect(`schedule telemetry ${schedule.name}`, () => scheduleService.publishScheduleTelemetry(thingsboardClient, emqxClient, schedule, 'end', {
+                                            holdingCommands: (0, schedule_execution_types_1.confirmedCommands)(finishReport, resetHoldingCommands),
+                                            coilCommands: (0, schedule_execution_types_1.confirmedCommands)(finishReport, resetCoilCommands),
+                                        }, resetConfigValues));
                                     }
                                     catch (telemetryError) {
                                         debugLog(`Failed to publish schedule end telemetry: ${telemetryError.message}`);

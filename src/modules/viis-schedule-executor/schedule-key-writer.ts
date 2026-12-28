@@ -1,5 +1,6 @@
 import { ModbusCmd } from './type';
 import { KeyOutcome, SchedulePhase } from './schedule-execution-types';
+import { wasNeverSent } from '../../core/modbus-link-error';
 
 export interface KeyWriterDeps {
     writeCoil: (cmd: ModbusCmd) => Promise<'written' | 'blocked'>;
@@ -9,6 +10,8 @@ export interface KeyWriterDeps {
     scaleWrite: (key: string, value: number) => number;
     scaleRead: (key: string, value: number) => number;
     delay: (ms: number) => Promise<void>;
+    /** Whether this error means the board cannot be reached at all; then the remaining tries are pointless. */
+    isLinkLost?: (message: string, attempt: number) => boolean;
 }
 
 export interface KeyWriterOpts {
@@ -28,6 +31,7 @@ export async function writeAndVerifyKey(
     let lastError: string | undefined;
     let lastRead: number | boolean | undefined;
     let rawWritten: number | boolean | undefined;
+    let maybeSent = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
@@ -51,6 +55,7 @@ export async function writeAndVerifyKey(
                 };
             }
 
+            maybeSent = true;
             if (!opts.verifyEnabled) {
                 return {
                     key: cmd.key, phase: opts.phase, fc: cmd.fc, address: cmd.address,
@@ -74,6 +79,14 @@ export async function writeAndVerifyKey(
             lastError = `verify_mismatch expected=${cmd.value} read=${lastRead}`;
         } catch (error) {
             lastError = (error as Error).message;
+            maybeSent = maybeSent || !wasNeverSent(lastError);
+            if (deps.isLinkLost?.(lastError, attempt)) {
+                return {
+                    key: cmd.key, phase: opts.phase, fc: cmd.fc, address: cmd.address,
+                    expected: cmd.value, rawWritten, read: lastRead, status: 'fail',
+                    attempts: attempt, error: lastError, linkLost: true, neverSent: !maybeSent,
+                };
+            }
         }
         if (attempt < maxAttempts) {
             await deps.delay(retryDelayMs);

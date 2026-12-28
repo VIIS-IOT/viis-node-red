@@ -2,6 +2,7 @@ import { MqttClientCore } from '../../core/mqtt-client';
 import { TabiotSchedule } from '../../orm/entities/schedule/TabiotSchedule';
 import { ConfigParameter, ModbusCmd } from './type';
 import { ExecutionReport, ExecutionStep, failedOutcomes } from './schedule-execution-types';
+import { LINK_LOST_REASON } from './schedule-link';
 import { ScheduleService } from './viis-schedule-executor-service';
 
 export function configParamsToStep(params: ConfigParameter[]): ExecutionStep {
@@ -36,9 +37,10 @@ export async function emitStartSideEffects(
         'start',
         commands,
         failedOutcomes(report).length === 0,
-        undefined,
+        report.linkLost ? LINK_LOST_REASON : undefined,
         { runId: report.runId, steps: report.steps }
     );
+    if (report.linkLost) return; // the user got one link-lost message instead of one per key
     for (const outcome of failedOutcomes(report)) {
         await service.sendKeyVerifyFailNotification(schedule, 'start', outcome);
     }
@@ -58,9 +60,10 @@ export async function emitEndSideEffects(
         'end',
         commands,
         failedOutcomes(report).length === 0,
-        undefined,
+        report.linkLost ? LINK_LOST_REASON : undefined,
         { runId: report.runId, steps: report.steps }
     );
+    if (report.linkLost) return; // the user got one link-lost message instead of one per key
     for (const outcome of failedOutcomes(report)) {
         await service.sendKeyVerifyFailNotification(schedule, 'end', outcome);
     }
