@@ -298,6 +298,29 @@ Chạy trên mỗi input trigger, kiểm tra schedule bị stuck "running":
 
 ---
 
+## 7.1 Lost link to the board (`schedule-link.ts`, `schedule-link-loss.ts`)
+
+Typical case: the USB-RS485 adapter drops when the pump contactor switches.
+
+**What counts as lost** (`core/modbus-link-error.ts`, `schedule-link.ts`): the port cannot be opened, breaks twice while
+in use, or the board answers nothing: 3 different addresses without an answer since its last one, or 2 when that was
+more than 20 s ago. One silent address on a board that answers the others is not a lost link: it keeps its 3 tries and
+the program goes on.
+
+| Moment | Behaviour |
+|---|---|
+| Before START | If the client is not connected (or 2 addresses stayed silent), one read decides. Board gone: the program is not started, status stays `finished`, nothing is published as ON. |
+| During START / FINISH | The first key that finds the link lost ends the run; the remaining keys are reported as failed without being tried. |
+| START failed | Status back to `finished`, one user notice (`schedule.link_lost`) and one audit entry per time window. The start is retried while the program is still due: on the first tick after the board answers a poller, or by one read per minute. |
+| Outputs may be ON | After a START that was partly sent, or a FINISH that was not delivered, the OFF commands are **owed**. They are sent as soon as the board answers (own tries after 1 min, then up to every 10 min), before any other program may start on that board. |
+| FINISH not delivered | The user is told that the device may still be running (`schedule.off_pending`) instead of "completed". |
+
+- State lives in global context `scheduleLinkLoss` and is **not** cleared at startup: an output that is ON stays ON through a restart.
+- Telemetry (START and FINISH) only contains the keys the board really took.
+- Programs over two or more boards keep the old behaviour: one dead board must not stop the others.
+
+---
+
 ## 8. Verification (per-key)
 
 | Config | Coil Verify | Holding Verify |

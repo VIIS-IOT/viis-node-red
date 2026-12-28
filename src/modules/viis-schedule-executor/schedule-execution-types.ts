@@ -30,6 +30,10 @@ export interface KeyOutcome {
     attempts: number;
     error?: string;
     verifySkipped?: boolean;
+    /** The link to the board was lost at this key, or before it (then `attempts` is 0). */
+    linkLost?: boolean;
+    /** The command certainly never reached the board. */
+    neverSent?: boolean;
 }
 
 export interface ExecutionStep {
@@ -45,10 +49,19 @@ export interface ExecutionReport {
     action: ScheduleAction;
     scheduleId: string;
     steps: ExecutionStep[];
+    /** The link to the board was lost during this run and the remaining commands were not tried. */
+    linkLost?: boolean;
 }
 
 export function failedOutcomes(report: ExecutionReport): KeyOutcome[] {
     return report.steps.flatMap(step => step.keys.filter(k => k.status === 'fail'));
+}
+
+/** The commands the board really took. Only these may be shown to the user as the device's state. */
+export function confirmedCommands<T extends ModbusCmd>(report: ExecutionReport, commands: T[]): T[] {
+    const target = (c: { key: string; fc: number; address: number }) => `${c.fc}:${c.address}:${c.key}`;
+    const passed = new Set(report.steps.flatMap(step => step.keys.filter(k => k.status === 'pass').map(target)));
+    return commands.filter(cmd => passed.has(target(cmd)));
 }
 
 export type { ModbusCmd };

@@ -59,6 +59,7 @@ const resilience_utils_1 = require("./resilience-utils");
 const axios_1 = __importStar(require("axios"));
 const uuid_1 = require("uuid");
 const schedule_coil_classify_1 = require("./schedule-coil-classify");
+const schedule_link_1 = require("./schedule-link");
 const schedule_key_writer_1 = require("./schedule-key-writer");
 const schedule_execution_buffer_1 = require("./schedule-execution-buffer");
 const schedule_log_ict_time_1 = require("../../ultils/schedule-log-ict-time");
@@ -783,6 +784,13 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
     verifyEnabledFor(cmd) {
         return cmd.fc === 5 ? !this.skipCoilVerify : this.verifyAfterWrite;
     }
+    /**
+     * Link state shared by all writes of one run. Undefined for a run over several boards: there one dead board
+     * must not stop the others, so every command keeps its own tries.
+     */
+    newRunLink(commands, alreadyLost = false) {
+        return new Set(commands.map(cmd => cmd.boardId)).size > 1 ? undefined : { lost: alreadyLost };
+    }
     makeKeyWriterDeps(modbusClient) {
         return {
             writeCoil: async (cmd) => {
@@ -803,12 +811,19 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
             delay: (ms) => this.delay(ms),
         };
     }
-    async writeCommandGroup(cmds, modbusClient, phase, logAction) {
-        var _a;
+    async writeCommandGroup(cmds, modbusClient, phase, logAction, link) {
+        var _a, _b;
         const outcomes = [];
         for (const cmd of cmds) {
+            if (link === null || link === void 0 ? void 0 : link.lost) {
+                outcomes.push((0, schedule_link_1.notSentOutcome)(cmd, phase));
+                continue;
+            }
             // Each key goes to its own board's client (multi-board) or the default client.
-            const deps = this.makeKeyWriterDeps(await this.clientFor(cmd, modbusClient));
+            const client = await this.clientFor(cmd, modbusClient);
+            const deps = this.makeKeyWriterDeps(client);
+            if (link)
+                deps.isLinkLost = (message, attempt) => (0, schedule_link_1.isLinkLost)(message, client, attempt);
             const outcome = await (0, schedule_key_writer_1.writeAndVerifyKey)(cmd, deps, {
                 phase,
                 verifyEnabled: this.verifyEnabledFor(cmd),
@@ -823,6 +838,11 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
                 this.logModbusCmd(logAction, Object.assign(Object.assign({}, cmd), { value: (_a = outcome.rawWritten) !== null && _a !== void 0 ? _a : cmd.value }));
             }
             outcomes.push(outcome);
+            if (link && outcome.linkLost) {
+                link.lost = true;
+                (_b = this.node) === null || _b === void 0 ? void 0 : _b.warn(`[MODBUS] LINK LOST at ${cmd.key}: remaining commands of this run are not sent | ${outcome.error}`);
+                continue;
+            }
             await this.delay(100);
         }
         return outcomes;
@@ -856,6 +876,7 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
  */
     async executeModbusCommands(modbusClient, commands, schedule, options) {
         var _a, _b;
+        const link = this.newRunLink([...commands.holdingCommands, ...commands.coilCommands], options === null || options === void 0 ? void 0 : options.linkLost);
         const buffer = new schedule_execution_buffer_1.ExecutionStepBuffer((_a = options === null || options === void 0 ? void 0 : options.runId) !== null && _a !== void 0 ? _a : (0, uuid_1.v4)(), 'start', (_b = schedule === null || schedule === void 0 ? void 0 : schedule.name) !== null && _b !== void 0 ? _b : 'unknown');
         if (this.node && (commands.holdingCommands.length > 0 || commands.coilCommands.length > 0)) {
             this.node.warn(`[MODBUS] EXEC ${(schedule === null || schedule === void 0 ? void 0 : schedule.name) || '?'}: ${commands.holdingCommands.length} registers + ${commands.coilCommands.length} coils`);
@@ -863,11 +884,11 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
         const valveProgramCmds = commands.holdingCommands.filter(cmd => (0, schedule_valve_program_1.isValveProgramHoldingKey)(cmd.key));
         const otherHoldingCmds = commands.holdingCommands.filter(cmd => !(0, schedule_valve_program_1.isValveProgramHoldingKey)(cmd.key));
         if (valveProgramCmds.length > 0) {
-            const keys = await this.writeCommandGroup(valveProgramCmds, modbusClient, 'set_valve_program', 'WRITE');
+            const keys = await this.writeCommandGroup(valveProgramCmds, modbusClient, 'set_valve_program', 'WRITE', link);
             buffer.pushPhase({ phase: 'set_valve_program', keys });
         }
         if (otherHoldingCmds.length > 0) {
-            const keys = await this.writeCommandGroup(otherHoldingCmds, modbusClient, 'set_holding', 'WRITE');
+            const keys = await this.writeCommandGroup(otherHoldingCmds, modbusClient, 'set_holding', 'WRITE', link);
             buffer.pushPhase({ phase: 'set_holding', keys });
         }
         const { powerCoils, pumpCoils, valveCoils, otherCoils } = (0, schedule_coil_classify_1.classifyCoils)(commands.coilCommands);
@@ -877,14 +898,14 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
                 this.node.warn(`🔧 START ${schedule.name}: valve(${valveCoils.length}) → other(${otherCoils.length}) → delay → pump(${pumpCoils.length}) → power(${powerCoils.length})`);
             }
             if (valveCoils.length > 0) {
-                const keys = await this.writeCommandGroup(valveCoils, modbusClient, 'open_valves', 'START');
+                const keys = await this.writeCommandGroup(valveCoils, modbusClient, 'open_valves', 'START', link);
                 buffer.pushPhase({ phase: 'open_valves', keys });
             }
             if (otherCoils.length > 0) {
-                const keys = await this.writeCommandGroup(otherCoils, modbusClient, 'other_coils', 'START');
+                const keys = await this.writeCommandGroup(otherCoils, modbusClient, 'other_coils', 'START', link);
                 buffer.pushPhase({ phase: 'other_coils', keys });
             }
-            if (pumpCoils.length > 0 || powerCoils.length > 0) {
+            if (!(link === null || link === void 0 ? void 0 : link.lost) && (pumpCoils.length > 0 || powerCoils.length > 0)) {
                 if (this.node)
                     this.node.warn(`[MODBUS] ⏱️ delay before PUMP/POWER...`);
                 const t0 = Date.now();
@@ -892,19 +913,19 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
                 buffer.pushPhase({ phase: 'water_hammer_delay', keys: [], ok: true, duration_ms: Date.now() - t0 });
             }
             if (pumpCoils.length > 0) {
-                const keys = await this.writeCommandGroup(pumpCoils, modbusClient, 'start_pumps', 'START');
+                const keys = await this.writeCommandGroup(pumpCoils, modbusClient, 'start_pumps', 'START', link);
                 buffer.pushPhase({ phase: 'start_pumps', keys });
             }
             if (powerCoils.length > 0) {
-                const keys = await this.writeCommandGroup(powerCoils, modbusClient, 'system_power', 'START');
+                const keys = await this.writeCommandGroup(powerCoils, modbusClient, 'system_power', 'START', link);
                 buffer.pushPhase({ phase: 'system_power', keys });
             }
         }
         else if (commands.coilCommands.length > 0) {
-            const keys = await this.writeCommandGroup(commands.coilCommands, modbusClient, 'other_coils', 'WRITE');
+            const keys = await this.writeCommandGroup(commands.coilCommands, modbusClient, 'other_coils', 'WRITE', link);
             buffer.pushPhase({ phase: 'other_coils', keys });
         }
-        return buffer.toReport();
+        return Object.assign(Object.assign({}, buffer.toReport()), ((link === null || link === void 0 ? void 0 : link.lost) ? { linkLost: true } : {}));
     }
     /**
      * Xác thực việc ghi modbus
@@ -1368,6 +1389,7 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
         ];
         const { powerCoils, pumpCoils, valveCoils, otherCoils } = (0, schedule_coil_classify_1.classifyCoils)(coilCommands);
         const holdingRegisters = commands.filter(cmd => cmd.fc === 6);
+        const link = this.newRunLink([...coilCommands, ...holdingRegisters]);
         const holdingPhase = (options === null || options === void 0 ? void 0 : options.unusedHoldingReset) ? 'reset_unused_holding' : 'reset_holding';
         if (this.node) {
             this.node.warn(`[MODBUS] RESET ${(schedule === null || schedule === void 0 ? void 0 : schedule.name) || '?'}: ${holdingRegisters.length} registers + ${coilCommands.length} coils (ordered=${isFinishing})`);
@@ -1377,19 +1399,19 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
                 return;
             }
             const offHoldings = holdingRegisters.map(cmd => (Object.assign(Object.assign({}, cmd), { value: 0 })));
-            const keys = await this.writeCommandGroup(offHoldings, modbusClient, holdingPhase, 'RESET');
+            const keys = await this.writeCommandGroup(offHoldings, modbusClient, holdingPhase, 'RESET', link);
             buffer.pushPhase({ phase: holdingPhase, keys });
         };
         if (isFinishing) {
             if (pumpCoils.length > 0) {
-                const keys = await this.writeCommandGroup(pumpCoils.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'stop_pumps', 'RESET');
+                const keys = await this.writeCommandGroup(pumpCoils.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'stop_pumps', 'RESET', link);
                 buffer.pushPhase({ phase: 'stop_pumps', keys });
             }
             if (otherCoils.length > 0) {
-                const keys = await this.writeCommandGroup(otherCoils.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'other_coils', 'RESET');
+                const keys = await this.writeCommandGroup(otherCoils.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'other_coils', 'RESET', link);
                 buffer.pushPhase({ phase: 'other_coils', keys });
             }
-            if (valveCoils.length > 0) {
+            if (!(link === null || link === void 0 ? void 0 : link.lost) && valveCoils.length > 0) {
                 if (this.node)
                     this.node.warn(`[MODBUS] ⏱️ delay after PUMP stop (valves still open)...`);
                 const t0 = Date.now();
@@ -1397,23 +1419,23 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
                 buffer.pushPhase({ phase: 'water_hammer_delay', keys: [], ok: true, duration_ms: Date.now() - t0 });
             }
             if (valveCoils.length > 0) {
-                const keys = await this.writeCommandGroup(valveCoils.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'close_valves', 'RESET');
+                const keys = await this.writeCommandGroup(valveCoils.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'close_valves', 'RESET', link);
                 buffer.pushPhase({ phase: 'close_valves', keys });
             }
             await resetHoldings();
             if (powerCoils.length > 0) {
-                const keys = await this.writeCommandGroup(powerCoils.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'system_power', 'RESET');
+                const keys = await this.writeCommandGroup(powerCoils.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'system_power', 'RESET', link);
                 buffer.pushPhase({ phase: 'system_power', keys });
             }
         }
         else {
             await resetHoldings();
             if (coilCommands.length > 0) {
-                const keys = await this.writeCommandGroup(coilCommands.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'other_coils', 'RESET');
+                const keys = await this.writeCommandGroup(coilCommands.map(cmd => (Object.assign(Object.assign({}, cmd), { value: false }))), modbusClient, 'other_coils', 'RESET', link);
                 buffer.pushPhase({ phase: 'other_coils', keys });
             }
         }
-        const report = buffer.toReport();
+        const report = Object.assign(Object.assign({}, buffer.toReport()), ((link === null || link === void 0 ? void 0 : link.lost) ? { linkLost: true } : {}));
         return { report, allSuccessful: (0, schedule_execution_types_1.failedOutcomes)(report).length === 0 };
     }
     /**
@@ -2331,6 +2353,56 @@ let ScheduleService = ScheduleService_1 = class ScheduleService {
             if (this.node) {
                 this.node.warn(`❌ HTTP VERIFY FAIL NOTIFICATION: ${schedule.name} | ${errorMessage}`);
             }
+            return false;
+        }
+    }
+    /**
+     * Tell the user that a program could not start, or could not be switched off, because the link to the board is lost.
+     * One message in plain words, instead of one "verify fail" per key next to a "started successfully".
+     */
+    async sendLinkLostNotification(schedule, action) {
+        var _a, _b, _c, _d, _e, _f;
+        const backendUrl = ((_a = this.globalHelper) === null || _a === void 0 ? void 0 : _a.getEnvVar('VIIS_BACKEND', '')) || '';
+        const deviceAccessToken = ((_b = this.globalHelper) === null || _b === void 0 ? void 0 : _b.getEnvVar('DEVICE_ACCESS_TOKEN', '')) || '';
+        const deviceId = ((_c = this.globalHelper) === null || _c === void 0 ? void 0 : _c.getEnvVar('DEVICE_ID', 'unknown')) || 'unknown';
+        if (!backendUrl || !deviceAccessToken) {
+            (_d = this.node) === null || _d === void 0 ? void 0 : _d.warn('⚠️ HTTP NOTIFICATION SKIPPED: Missing VIIS_BACKEND or DEVICE_ACCESS_TOKEN');
+            return false;
+        }
+        const scheduleName = schedule.label || schedule.name;
+        const msg = action === 'start'
+            ? `Lịch trình "${scheduleName}" không chạy được do mất kết nối với bo mạch điều khiển. Hệ thống sẽ tự chạy nếu có kết nối lại trước giờ kết thúc`
+            : `Lịch trình "${scheduleName}" đã hết giờ nhưng chưa tắt được thiết bị do mất kết nối với bo mạch điều khiển. Hệ thống sẽ tự tắt khi có kết nối lại, vui lòng kiểm tra bơm và van tại vườn`;
+        const payload = {
+            alarm_name: scheduleName,
+            id: deviceId,
+            msg,
+            // Keys the server and app do not translate yet, so they show msg with its reason
+            message_key: `iot.notification.schedule.${action === 'start' ? 'link_lost' : 'off_pending'}`,
+            message_params: { scheduleName, action, error: 'link_lost' },
+            message_locale: 'vi-VN',
+            severity: 'error',
+            trigger_time: new Date().toISOString(),
+            tb_alarm_id: `${schedule.name}:link_lost:${action}`,
+            alarm_status: 'Pending',
+            clear_by: '',
+            clear_by_user_id: '',
+            entity: deviceId,
+        };
+        try {
+            await this.executeWithResilience(() => axios_1.default.post(`${backendUrl}/api/v2/alarm/notification-by-token`, payload, {
+                params: { device_access_token: deviceAccessToken },
+                headers: { 'Content-Type': 'application/json' },
+                timeout: 10000,
+            }), {
+                maxRetries: 3, baseDelay: 1000, maxDelay: 10000, timeout: 10000,
+                circuitBreakerKey: 'backend-notification', circuitBreakerThreshold: 5, circuitBreakerTimeout: 30000,
+            });
+            (_e = this.node) === null || _e === void 0 ? void 0 : _e.warn(`📡 HTTP LINK LOST: ${schedule.name} | ${action}`);
+            return true;
+        }
+        catch (error) {
+            (_f = this.node) === null || _f === void 0 ? void 0 : _f.warn(`❌ HTTP LINK LOST NOTIFICATION: ${schedule.name} | ${error.message}`);
             return false;
         }
     }

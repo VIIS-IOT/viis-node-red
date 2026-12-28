@@ -24,6 +24,7 @@ import { v4 as uuidv4 } from "uuid";
 import { ProtectionGateService } from "../viis-device-protection/services/protection-gate-service";
 import { GLOBAL_CONTEXT_KEYS } from "../viis-telemetry/viis-telemetry-constants";
 import { classifyCoils, impliedFinishPumpCommands } from "./schedule-coil-classify";
+import { isLinkLost, notSentOutcome, RunLink } from "./schedule-link";
 import { writeAndVerifyKey, KeyWriterDeps } from "./schedule-key-writer";
 import { ExecutionStepBuffer } from "./schedule-execution-buffer";
 import { buildScheduleLogIctDateTime } from "../../ultils/schedule-log-ict-time";
@@ -850,6 +851,14 @@ export class ScheduleService {
         return cmd.fc === 5 ? !this.skipCoilVerify : this.verifyAfterWrite;
     }
 
+    /**
+     * Link state shared by all writes of one run. Undefined for a run over several boards: there one dead board
+     * must not stop the others, so every command keeps its own tries.
+     */
+    private newRunLink(commands: ModbusCmd[], alreadyLost: boolean = false): RunLink | undefined {
+        return new Set(commands.map(cmd => cmd.boardId)).size > 1 ? undefined : { lost: alreadyLost };
+    }
+
     private makeKeyWriterDeps(modbusClient: ModbusClientCore): KeyWriterDeps {
         return {
             writeCoil: async (cmd) => {
@@ -875,12 +884,19 @@ export class ScheduleService {
         cmds: ModbusCmd[],
         modbusClient: ModbusClientCore,
         phase: SchedulePhase,
-        logAction: string
+        logAction: string,
+        link?: RunLink
     ): Promise<KeyOutcome[]> {
         const outcomes: KeyOutcome[] = [];
         for (const cmd of cmds) {
+            if (link?.lost) {
+                outcomes.push(notSentOutcome(cmd, phase));
+                continue;
+            }
             // Each key goes to its own board's client (multi-board) or the default client.
-            const deps = this.makeKeyWriterDeps(await this.clientFor(cmd, modbusClient));
+            const client = await this.clientFor(cmd, modbusClient);
+            const deps = this.makeKeyWriterDeps(client);
+            if (link) deps.isLinkLost = (message, attempt) => isLinkLost(message, client, attempt);
             const outcome = await writeAndVerifyKey(cmd, deps, {
                 phase,
                 verifyEnabled: this.verifyEnabledFor(cmd),
@@ -893,6 +909,11 @@ export class ScheduleService {
                 this.logModbusCmd(logAction, { ...cmd, value: outcome.rawWritten ?? cmd.value });
             }
             outcomes.push(outcome);
+            if (link && outcome.linkLost) {
+                link.lost = true;
+                this.node?.warn(`[MODBUS] LINK LOST at ${cmd.key}: remaining commands of this run are not sent | ${outcome.error}`);
+                continue;
+            }
             await this.delay(100);
         }
         return outcomes;
@@ -937,8 +958,9 @@ export class ScheduleService {
         modbusClient: ModbusClientCore,
         commands: { holdingCommands: ModbusCmd[], coilCommands: ModbusCmd[] },
         schedule?: TabiotSchedule,
-        options?: { runId?: string }
+        options?: { runId?: string; linkLost?: boolean }
     ): Promise<ExecutionReport> {
+        const link = this.newRunLink([...commands.holdingCommands, ...commands.coilCommands], options?.linkLost);
         const buffer = new ExecutionStepBuffer(
             options?.runId ?? uuidv4(),
             'start',
@@ -953,11 +975,11 @@ export class ScheduleService {
         const otherHoldingCmds = commands.holdingCommands.filter(cmd => !isValveProgramHoldingKey(cmd.key));
 
         if (valveProgramCmds.length > 0) {
-            const keys = await this.writeCommandGroup(valveProgramCmds, modbusClient, 'set_valve_program', 'WRITE');
+            const keys = await this.writeCommandGroup(valveProgramCmds, modbusClient, 'set_valve_program', 'WRITE', link);
             buffer.pushPhase({ phase: 'set_valve_program', keys });
         }
         if (otherHoldingCmds.length > 0) {
-            const keys = await this.writeCommandGroup(otherHoldingCmds, modbusClient, 'set_holding', 'WRITE');
+            const keys = await this.writeCommandGroup(otherHoldingCmds, modbusClient, 'set_holding', 'WRITE', link);
             buffer.pushPhase({ phase: 'set_holding', keys });
         }
 
@@ -970,15 +992,15 @@ export class ScheduleService {
             }
 
             if (valveCoils.length > 0) {
-                const keys = await this.writeCommandGroup(valveCoils, modbusClient, 'open_valves', 'START');
+                const keys = await this.writeCommandGroup(valveCoils, modbusClient, 'open_valves', 'START', link);
                 buffer.pushPhase({ phase: 'open_valves', keys });
             }
             if (otherCoils.length > 0) {
-                const keys = await this.writeCommandGroup(otherCoils, modbusClient, 'other_coils', 'START');
+                const keys = await this.writeCommandGroup(otherCoils, modbusClient, 'other_coils', 'START', link);
                 buffer.pushPhase({ phase: 'other_coils', keys });
             }
 
-            if (pumpCoils.length > 0 || powerCoils.length > 0) {
+            if (!link?.lost && (pumpCoils.length > 0 || powerCoils.length > 0)) {
                 if (this.node) this.node.warn(`[MODBUS] ⏱️ delay before PUMP/POWER...`);
                 const t0 = Date.now();
                 await this.delay(this.waterHammerDelayMs);
@@ -986,19 +1008,19 @@ export class ScheduleService {
             }
 
             if (pumpCoils.length > 0) {
-                const keys = await this.writeCommandGroup(pumpCoils, modbusClient, 'start_pumps', 'START');
+                const keys = await this.writeCommandGroup(pumpCoils, modbusClient, 'start_pumps', 'START', link);
                 buffer.pushPhase({ phase: 'start_pumps', keys });
             }
             if (powerCoils.length > 0) {
-                const keys = await this.writeCommandGroup(powerCoils, modbusClient, 'system_power', 'START');
+                const keys = await this.writeCommandGroup(powerCoils, modbusClient, 'system_power', 'START', link);
                 buffer.pushPhase({ phase: 'system_power', keys });
             }
         } else if (commands.coilCommands.length > 0) {
-            const keys = await this.writeCommandGroup(commands.coilCommands, modbusClient, 'other_coils', 'WRITE');
+            const keys = await this.writeCommandGroup(commands.coilCommands, modbusClient, 'other_coils', 'WRITE', link);
             buffer.pushPhase({ phase: 'other_coils', keys });
         }
 
-        return buffer.toReport();
+        return { ...buffer.toReport(), ...(link?.lost ? { linkLost: true } : {}) };
     }
 
     /**
@@ -1546,6 +1568,7 @@ export class ScheduleService {
         ];
         const { powerCoils, pumpCoils, valveCoils, otherCoils } = classifyCoils(coilCommands);
         const holdingRegisters = commands.filter(cmd => cmd.fc === 6);
+        const link = this.newRunLink([...coilCommands, ...holdingRegisters]);
         const holdingPhase: SchedulePhase = options?.unusedHoldingReset ? 'reset_unused_holding' : 'reset_holding';
 
         if (this.node) {
@@ -1557,43 +1580,43 @@ export class ScheduleService {
                 return;
             }
             const offHoldings = holdingRegisters.map(cmd => ({ ...cmd, value: 0 }));
-            const keys = await this.writeCommandGroup(offHoldings, modbusClient, holdingPhase, 'RESET');
+            const keys = await this.writeCommandGroup(offHoldings, modbusClient, holdingPhase, 'RESET', link);
             buffer.pushPhase({ phase: holdingPhase, keys });
         };
 
         if (isFinishing) {
             if (pumpCoils.length > 0) {
-                const keys = await this.writeCommandGroup(pumpCoils.map(cmd => ({ ...cmd, value: false })), modbusClient, 'stop_pumps', 'RESET');
+                const keys = await this.writeCommandGroup(pumpCoils.map(cmd => ({ ...cmd, value: false })), modbusClient, 'stop_pumps', 'RESET', link);
                 buffer.pushPhase({ phase: 'stop_pumps', keys });
             }
             if (otherCoils.length > 0) {
-                const keys = await this.writeCommandGroup(otherCoils.map(cmd => ({ ...cmd, value: false })), modbusClient, 'other_coils', 'RESET');
+                const keys = await this.writeCommandGroup(otherCoils.map(cmd => ({ ...cmd, value: false })), modbusClient, 'other_coils', 'RESET', link);
                 buffer.pushPhase({ phase: 'other_coils', keys });
             }
-            if (valveCoils.length > 0) {
+            if (!link?.lost && valveCoils.length > 0) {
                 if (this.node) this.node.warn(`[MODBUS] ⏱️ delay after PUMP stop (valves still open)...`);
                 const t0 = Date.now();
                 await this.delay(this.waterHammerDelayMs);
                 buffer.pushPhase({ phase: 'water_hammer_delay', keys: [], ok: true, duration_ms: Date.now() - t0 });
             }
             if (valveCoils.length > 0) {
-                const keys = await this.writeCommandGroup(valveCoils.map(cmd => ({ ...cmd, value: false })), modbusClient, 'close_valves', 'RESET');
+                const keys = await this.writeCommandGroup(valveCoils.map(cmd => ({ ...cmd, value: false })), modbusClient, 'close_valves', 'RESET', link);
                 buffer.pushPhase({ phase: 'close_valves', keys });
             }
             await resetHoldings();
             if (powerCoils.length > 0) {
-                const keys = await this.writeCommandGroup(powerCoils.map(cmd => ({ ...cmd, value: false })), modbusClient, 'system_power', 'RESET');
+                const keys = await this.writeCommandGroup(powerCoils.map(cmd => ({ ...cmd, value: false })), modbusClient, 'system_power', 'RESET', link);
                 buffer.pushPhase({ phase: 'system_power', keys });
             }
         } else {
             await resetHoldings();
             if (coilCommands.length > 0) {
-                const keys = await this.writeCommandGroup(coilCommands.map(cmd => ({ ...cmd, value: false })), modbusClient, 'other_coils', 'RESET');
+                const keys = await this.writeCommandGroup(coilCommands.map(cmd => ({ ...cmd, value: false })), modbusClient, 'other_coils', 'RESET', link);
                 buffer.pushPhase({ phase: 'other_coils', keys });
             }
         }
 
-        const report = buffer.toReport();
+        const report: ExecutionReport = { ...buffer.toReport(), ...(link?.lost ? { linkLost: true } : {}) };
         return { report, allSuccessful: failedOutcomes(report).length === 0 };
     }
 
@@ -2691,6 +2714,59 @@ export class ScheduleService {
             if (this.node) {
                 this.node.warn(`❌ HTTP VERIFY FAIL NOTIFICATION: ${schedule.name} | ${errorMessage}`);
             }
+            return false;
+        }
+    }
+
+    /**
+     * Tell the user that a program could not start, or could not be switched off, because the link to the board is lost.
+     * One message in plain words, instead of one "verify fail" per key next to a "started successfully".
+     */
+    async sendLinkLostNotification(schedule: TabiotSchedule, action: ScheduleAction): Promise<boolean> {
+        const backendUrl = this.globalHelper?.getEnvVar('VIIS_BACKEND', '') || '';
+        const deviceAccessToken = this.globalHelper?.getEnvVar('DEVICE_ACCESS_TOKEN', '') || '';
+        const deviceId = this.globalHelper?.getEnvVar('DEVICE_ID', 'unknown') || 'unknown';
+        if (!backendUrl || !deviceAccessToken) {
+            this.node?.warn('⚠️ HTTP NOTIFICATION SKIPPED: Missing VIIS_BACKEND or DEVICE_ACCESS_TOKEN');
+            return false;
+        }
+
+        const scheduleName = schedule.label || schedule.name;
+        const msg = action === 'start'
+            ? `Lịch trình "${scheduleName}" không chạy được do mất kết nối với bo mạch điều khiển. Hệ thống sẽ tự chạy nếu có kết nối lại trước giờ kết thúc`
+            : `Lịch trình "${scheduleName}" đã hết giờ nhưng chưa tắt được thiết bị do mất kết nối với bo mạch điều khiển. Hệ thống sẽ tự tắt khi có kết nối lại, vui lòng kiểm tra bơm và van tại vườn`;
+        const payload = {
+            alarm_name: scheduleName,
+            id: deviceId,
+            msg,
+            // Keys the server and app do not translate yet, so they show msg with its reason
+            message_key: `iot.notification.schedule.${action === 'start' ? 'link_lost' : 'off_pending'}`,
+            message_params: { scheduleName, action, error: 'link_lost' },
+            message_locale: 'vi-VN',
+            severity: 'error',
+            trigger_time: new Date().toISOString(),
+            tb_alarm_id: `${schedule.name}:link_lost:${action}`,
+            alarm_status: 'Pending',
+            clear_by: '',
+            clear_by_user_id: '',
+            entity: deviceId,
+        };
+        try {
+            await this.executeWithResilience(
+                () => axios.post(`${backendUrl}/api/v2/alarm/notification-by-token`, payload, {
+                    params: { device_access_token: deviceAccessToken },
+                    headers: { 'Content-Type': 'application/json' },
+                    timeout: 10000,
+                }),
+                {
+                    maxRetries: 3, baseDelay: 1000, maxDelay: 10000, timeout: 10000,
+                    circuitBreakerKey: 'backend-notification', circuitBreakerThreshold: 5, circuitBreakerTimeout: 30000,
+                }
+            );
+            this.node?.warn(`📡 HTTP LINK LOST: ${schedule.name} | ${action}`);
+            return true;
+        } catch (error) {
+            this.node?.warn(`❌ HTTP LINK LOST NOTIFICATION: ${schedule.name} | ${(error as Error).message}`);
             return false;
         }
     }

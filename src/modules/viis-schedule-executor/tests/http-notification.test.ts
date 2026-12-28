@@ -539,4 +539,14 @@ describe('HTTP Notification to Backend', () => {
             )).resolves.toBe(false);
         });
     });
+
+    // The server and the app replace msg by their own sentence for these keys ("... không thể bắt đầu"), which drops the reason
+    test('a lost link reaches the user with its reason, not as a generic sentence', async () => {
+        mockedAxios.post.mockResolvedValue({ status: 200, data: { status: 'success' } });
+        await scheduleService.sendLinkLostNotification(createTestSchedule(), 'start');
+
+        const payload = mockedAxios.post.mock.calls[0][1] as { msg: string; message_key: string };
+        expect(payload.msg).toContain('mất kết nối với bo mạch điều khiển');
+        expect(payload.message_key).not.toMatch(/schedule\.(started|completed|failed)$/);
+    });
 });
