@@ -929,6 +929,20 @@ module.exports = function (RED: NodeAPI) {
                 }
 
                 const enabledScheduleIds = schedules.map(s => s.name);
+                // Never reset from a single stale snapshot. Re-read only if
+                // a previously active schedule disappeared. A real disable
+                // still takes effect in this tick, with the original OFF logic.
+                const missing = Object.keys(activeModbusCommands).filter(id => !enabledScheduleIds.includes(id));
+                if (missing.length) {
+                    await new Promise<void>(resolve => setTimeout(resolve, 300));
+                    const confirmed = new Set((await scheduleService.getDueSchedules()).map(s => s.name));
+                    for (const id of missing) {
+                        if (confirmed.has(id) || isScheduleTransitionInFlight(globalContext, id)) {
+                            enabledScheduleIds.push(id);
+                            debugLog('Preserving active schedule after recheck: ' + id);
+                        }
+                    }
+                }
 
                 for (const scheduleId in activeModbusCommands) {
                     if (!enabledScheduleIds.includes(scheduleId)) {

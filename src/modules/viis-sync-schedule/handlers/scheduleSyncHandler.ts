@@ -22,7 +22,6 @@ export class ScheduleSyncHandler {
     /** Repository for schedule plans */
     private readonly planRepo: Repository<TabiotSchedulePlan>;
     /** Repository for schedules */
-    private readonly scheduleRepo: Repository<TabiotSchedule>;
     /** Node-RED node instance */
     private readonly node: Node;
     /** API service for server communication */
@@ -47,7 +46,6 @@ export class ScheduleSyncHandler {
      */
     constructor(dbService: DatabaseService, node: Node, accessToken: string) {
         this.planRepo = dbService.getSchedulePlanRepository();
-        this.scheduleRepo = dbService.getScheduleRepository();
         this.node = node;
         this.apiService = new ApiService(accessToken, (node as any).context());
         this.syncStateService = new SyncStateService(node);
@@ -157,18 +155,28 @@ export class ScheduleSyncHandler {
             logger.info(this.node, `Syncing schedule plan: ${serverPlan.name} (${serverPlan.label})`);
 
             // Check if plan exists locally
-            const localPlan = await this.planRepo.findOneBy({ name: serverPlan.name });
-
-            if (!localPlan) {
-                // Plan doesn't exist locally, create it
-                await this.createSchedulePlan(serverPlan);
-            } else {
-                // Plan exists locally, check if it needs updating
-                await this.updateSchedulePlanIfNeeded(localPlan, serverPlan);
+            const rows = serverPlan.schedules;
+            if (Array.isArray(rows)) {
+                const ids = new Set(rows.map(row => row?.id));
+                if (ids.size !== rows.length || rows.some(row =>
+                    typeof row?.id !== 'string' || !row.id.trim() || row.id !== row.id.trim())) {
+                    logger.warn(this.node, 'Skipping plan with invalid or duplicate schedule IDs: ' + serverPlan.name);
+                    return;
+                }
             }
 
-            // Sync schedules for this plan
-            await this.syncSchedulesForPlan(serverPlan);
+            // A reader must see the old or the new plan, never a partial update.
+            await this.planRepo.manager.transaction(async manager => {
+                const plans = manager.getRepository(TabiotSchedulePlan);
+                const schedules = manager.getRepository(TabiotSchedule);
+                const localPlan = await plans.findOneBy({ name: serverPlan.name });
+                if (!localPlan) {
+                    await this.createSchedulePlan(serverPlan, plans);
+                } else {
+                    await this.updateSchedulePlanIfNeeded(localPlan, serverPlan, plans);
+                }
+                await this.syncSchedulesForPlan(serverPlan, schedules);
+            });
 
             logger.info(this.node, `Completed sync for schedule plan: ${serverPlan.name}`);
         } catch (error) {
@@ -183,7 +191,7 @@ export class ScheduleSyncHandler {
      * @param serverPlan - Schedule plan data from server
      * @returns Promise that resolves when the plan is created
      */
-    private async createSchedulePlan(serverPlan: ServerSchedulePlan): Promise<void> {
+    private async createSchedulePlan(serverPlan: ServerSchedulePlan, plans: Repository<TabiotSchedulePlan>): Promise<void> {
         try {
             logger.info(this.node, `Creating new schedule plan: ${serverPlan.name}`);
 
@@ -204,7 +212,7 @@ export class ScheduleSyncHandler {
             newPlan.start_date = serverPlan.start_date || null;
             newPlan.end_date = serverPlan.end_date || null;
 
-            await this.planRepo.save(newPlan);
+            await plans.save(newPlan);
             this.syncStats.plansCreated++;
             logger.info(this.node, `Created schedule plan: ${serverPlan.name}`);
         } catch (error) {
@@ -222,7 +230,8 @@ export class ScheduleSyncHandler {
      */
     private async updateSchedulePlanIfNeeded(
         localPlan: TabiotSchedulePlan,
-        serverPlan: ServerSchedulePlan
+        serverPlan: ServerSchedulePlan,
+        plans: Repository<TabiotSchedulePlan>
     ): Promise<void> {
         try {
             const serverModified = new Date(serverPlan.modified);
@@ -249,7 +258,7 @@ export class ScheduleSyncHandler {
                 end_date: serverPlan.end_date ? new Date(serverPlan.end_date) : null
             });
 
-            await this.planRepo.save(localPlan);
+            await plans.save(localPlan);
             this.syncStats.plansUpdated++;
             logger.info(this.node, `Updated schedule plan: ${serverPlan.name}`);
         } catch (error) {
@@ -264,7 +273,7 @@ export class ScheduleSyncHandler {
      * @param serverPlan - Schedule plan data from server
      * @returns Promise that resolves when all schedules are synchronized
      */
-    private async syncSchedulesForPlan(serverPlan: ServerSchedulePlan): Promise<void> {
+    private async syncSchedulesForPlan(serverPlan: ServerSchedulePlan, repo: Repository<TabiotSchedule>): Promise<void> {
         try {
             const { schedules } = serverPlan;
 
@@ -275,12 +284,17 @@ export class ScheduleSyncHandler {
 
             logger.info(this.node, `Syncing ${schedules.length} schedules for plan ${serverPlan.name}`);
 
-            // Find deleted schedules in local that no longer exist on server
-            await this.detectDeletedSchedules(schedules, serverPlan.name);
-
-            // Process each schedule
+            // VIIS also sends 0 as an unspecified count for populated plans.
+            // Never infer removals from an inconsistent snapshot.
+            const count = Number(serverPlan.schedule_count);
+            if (Number.isSafeInteger(count) && (count === schedules.length ||
+                (count === 0 && schedules.length > 0))) {
+                await this.detectDeletedSchedules(schedules, serverPlan.name, repo);
+            } else {
+                logger.warn(this.node, 'Skipping inferred deletions for incomplete plan ' + serverPlan.name);
+            }
             for (const serverSchedule of schedules) {
-                await this.syncSchedule(serverSchedule, serverPlan.name);
+                await this.syncSchedule(serverSchedule, serverPlan.name, repo);
             }
 
             logger.info(this.node, `Completed syncing schedules for plan ${serverPlan.name}`);
@@ -297,19 +311,22 @@ export class ScheduleSyncHandler {
      * @param planName - Parent schedule plan name
      * @returns Promise that resolves when the schedule is synchronized
      */
-    private async syncSchedule(serverSchedule: ServerSchedule, planName: string): Promise<void> {
+    private async syncSchedule(serverSchedule: ServerSchedule, planName: string, repo: Repository<TabiotSchedule>): Promise<void> {
         try {
             logger.info(this.node, `Syncing schedule: ${serverSchedule.name}`);
 
             // Check if schedule exists locally
-            const localSchedule = await this.scheduleRepo.findOneBy({ name: serverSchedule.id });
+            const localSchedule = await repo.findOne({
+                where: { name: serverSchedule.id },
+                lock: { mode: 'pessimistic_write' }
+            });
 
             if (!localSchedule) {
                 // Schedule doesn't exist locally, create it
-                await this.createSchedule(serverSchedule, planName);
+                await this.createSchedule(serverSchedule, planName, repo);
             } else {
                 // Schedule exists locally, check if it needs updating
-                await this.updateScheduleIfNeeded(localSchedule, serverSchedule);
+                await this.updateScheduleIfNeeded(localSchedule, serverSchedule, repo);
             }
 
             logger.info(this.node, `Completed sync for schedule: ${serverSchedule.name}`);
@@ -326,7 +343,7 @@ export class ScheduleSyncHandler {
      * @param planName - Parent schedule plan name
      * @returns Promise that resolves when the schedule is created
      */
-    private async createSchedule(serverSchedule: ServerSchedule, planName: string): Promise<void> {
+    private async createSchedule(serverSchedule: ServerSchedule, planName: string, repo: Repository<TabiotSchedule>): Promise<void> {
         try {
             logger.info(this.node, `Creating new schedule: ${serverSchedule.name}`);
 
@@ -354,7 +371,7 @@ export class ScheduleSyncHandler {
             newSchedule.creation = adjustToUTC7(new Date());
             newSchedule.modified = adjustToUTC7(new Date());
 
-            await this.scheduleRepo.save(newSchedule);
+            await repo.save(newSchedule);
             this.syncStats.schedulesCreated++;
             this.syncStats.totalSchedules++;
             logger.info(this.node, `Created schedule: ${serverSchedule.name}`);
@@ -373,7 +390,8 @@ export class ScheduleSyncHandler {
      */
     private async updateScheduleIfNeeded(
         localSchedule: TabiotSchedule,
-        serverSchedule: ServerSchedule
+        serverSchedule: ServerSchedule,
+        repo: Repository<TabiotSchedule>
     ): Promise<void> {
         try {
             // If local was created locally and is not deleted, only update if server version is newer
@@ -390,11 +408,16 @@ export class ScheduleSyncHandler {
 
             logger.info(this.node, `Updating schedule: ${serverSchedule.name}`);
 
+            // Server telemetry may lag the local executor. An active run must
+            // not be restarted by a stale "finished" status in a sync response.
+            const active = (this.node.context().global.get('activeModbusCommands') || {}) as Record<string, unknown[]>;
+            const keepRunning = localSchedule.status === 'running' && active[localSchedule.name]?.length > 0 &&
+                serverSchedule.enable && !serverSchedule.is_deleted && serverSchedule.status === 'finished';
             // Update local schedule with server data
             Object.assign(localSchedule, {
                 label: serverSchedule.name,
                 modified: serverSchedule.modified || localSchedule.modified,
-                status: (serverSchedule.status as 'running' | 'stopped' | 'finished' | '') || 'finished', // Default to 'finished' if null/empty
+                status: keepRunning ? 'running' : (serverSchedule.status as 'running' | 'stopped' | 'finished' | '') || 'finished', // Default to 'finished' if null/empty
                 action: typeof serverSchedule.action === 'object'
                     ? JSON.stringify(serverSchedule.action)
                     : serverSchedule.action,
@@ -410,7 +433,7 @@ export class ScheduleSyncHandler {
                 is_deleted: serverSchedule.is_deleted,
             });
 
-            await this.scheduleRepo.save(localSchedule);
+            await repo.save(localSchedule);
             this.syncStats.schedulesUpdated++;
             this.syncStats.totalSchedules++;
             logger.info(this.node, `Updated schedule: ${serverSchedule.name}`);
@@ -429,12 +452,12 @@ export class ScheduleSyncHandler {
      * @param planName - Schedule plan name
      * @returns Promise that resolves when deleted schedules are processed
      */
-    private async detectDeletedSchedules(serverSchedules: ServerSchedule[], planName: string): Promise<void> {
+    private async detectDeletedSchedules(serverSchedules: ServerSchedule[], planName: string, repo: Repository<TabiotSchedule>): Promise<void> {
         try {
             logger.info(this.node, `Checking for deleted schedules in plan ${planName}`);
 
             // Get all active schedules for this plan from local DB
-            const localSchedules = await this.scheduleRepo.find({
+            const localSchedules = await repo.find({
                 where: {
                     schedule_plan_id: planName,
                     is_deleted: 0
@@ -446,15 +469,11 @@ export class ScheduleSyncHandler {
                 return;
             }
 
-            // Create a map of server schedule names for fast lookup
-            const serverScheduleMap = new Map<string, boolean>();
-            serverSchedules.forEach(schedule => {
-                serverScheduleMap.set(schedule.name, true);
-            });
-
-            // Find schedules that exist locally but not on server
+            // Local name stores server id. Display names can change or repeat.
+            const serverIds = new Set(serverSchedules.map(schedule => schedule.id));
             const deletedSchedules = localSchedules.filter(localSchedule =>
-                !serverScheduleMap.has(localSchedule.name)
+                !(localSchedule.is_from_local === 1 && localSchedule.is_synced !== 1) &&
+                !serverIds.has(localSchedule.name)
             );
 
             if (deletedSchedules.length === 0) {
@@ -471,7 +490,7 @@ export class ScheduleSyncHandler {
                 deletedSchedule.is_deleted = 1;
                 deletedSchedule.modified = adjustToUTC7(new Date());
 
-                await this.scheduleRepo.save(deletedSchedule);
+                await repo.save(deletedSchedule);
                 this.syncStats.schedulesUpdated++;
                 this.syncStats.totalSchedules++;
             }
